@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b0d18">
+  <title>NX-SFY | Control Center</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <div class="ambient ambient-one"></div><div class="ambient ambient-two"></div>
+  <header class="topbar">
+    <a class="brand" href="/"><span class="brand-mark">N</span><span>NX-SFY</span></a>
+    <div class="top-right"><span class="live-dot"></span><span>CONTROL CENTER</span></div>
+  </header>
+  <main class="wrap">
+    <section class="hero">
+      <div class="eyebrow">NX-SFY PLATFORM <span>•</span> WEB CONTROL</div>
+      <h1>Control your<br><span>workspace.</span></h1>
+      <p class="lead">A clean, simple place to manage your authorized services.</p>
+    </section>
+
+    <section class="dashboard">
+      <div class="panel main-panel">
+        <div class="panel-head">
+          <div><div class="small-label">SERVICE STATUS</div><h2>Demo service</h2></div>
+          <div id="statusPill" class="status-pill stopped"><i></i><span>STOPPED</span></div>
+        </div>
+        <div class="status-display">
+          <div class="pulse-ring"><div class="center-icon">N</div></div>
+          <div><div class="big-status" id="statusText">Ready to start</div><div class="muted" id="startedAt">No active session</div></div>
+        </div>
+        <div class="actions">
+          <button id="startBtn" class="btn btn-primary"><span>▶</span> Start service</button>
+          <button id="stopBtn" class="btn btn-secondary" disabled>■ Stop service</button>
+        </div>
+        <p class="hint">This starter includes a harmless demo service state. Connect only services you own and are authorized to operate.</p>
+      </div>
+      <div class="panel info-panel">
+        <div class="small-label">SYSTEM OVERVIEW</div>
+        <div class="metric"><span>Platform</span><strong>NX-SFY</strong></div>
+        <div class="metric"><span>Backend</span><strong>Python / Flask</strong></div>
+        <div class="metric"><span>Interface</span><strong>Web Dashboard</strong></div>
+        <div class="metric"><span>Connection</span><strong class="connected"><i></i> API ready</strong></div>
+      </div>
+    </section>
+
+    <section class="panel logs-panel">
+      <div class="panel-head"><div><div class="small-label">ACTIVITY</div><h2>Recent events</h2></div><span class="muted">Live updates</span></div>
+      <div id="logs" class="logs"><div class="empty">No events yet. Start the demo service to see activity.</div></div>
+    </section>
+    <footer>© <span id="year"></span> NX-SFY <span>•</span> Control Center</footer>
+  </main>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
