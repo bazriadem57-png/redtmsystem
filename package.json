@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "engines": { "node": "20.x" },
+  "engines": { "node": ">=22" },
   "scripts": {
     "init-db": "node scripts/init-db.js",
     "admin": "node scripts/admin-cli.js"
