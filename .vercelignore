@@ -1,0 +1,7 @@
+api/admin/keys/
+api/admin/maintenance/
+api/admin/_common.js
+api/admin/login.js
+api/admin/logout.js
+api/admin/session.js
+api/admin/status.js
