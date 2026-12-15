@@ -1,0 +1,10 @@
+name = "nx-sfy"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+keep_vars = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nxcybeer"
+database_id = "be02fea8-1c83-4305-945f-09b9ea62e889"
