@@ -1,5 +1,5 @@
-
-const DAY = 864e5;
+const HOUR = 36e5;
+const DAY = 24 * HOUR;
 const enc = new TextEncoder();
 const json = (data, status = 200) => Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
 const b64 = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -18,7 +18,12 @@ async function verify(request, secret) {
   const p = JSON.parse(atob(body.replace(/-/g, "+").replace(/_/g, "/")));
   return p.exp && p.exp < Date.now() ? null : p;
 }
-
+// كلمات سر الموزعين تخزن مشفرة (PBKDF2) ولا يمكن قراءتها من قاعدة البيانات
+async function hashPassword(password, salt = b64(crypto.getRandomValues(new Uint8Array(16)))) {
+  const k = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: enc.encode(salt), iterations: 25000 }, k, 256);
+  return salt + ":" + b64(bits);
+}
 function newKey() {
   const A = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   const s = [...crypto.getRandomValues(new Uint8Array(16))].map((n) => A[n % 32]).join("");
@@ -29,67 +34,113 @@ const int = (v, min, max) => {
   if (!Number.isInteger(n) || n < min || n > max) throw new Error("bad_input");
   return n;
 };
+// المفاتيح القديمة بدون hours تبقى محسوبة بالأيام
+const hoursOf = (k) => k.hours || k.days * 24;
+
+// ينشئ الجداول والأعمدة الجديدة تلقائيا، بدون مسح أي بيانات قديمة
+let ready = null;
+function ensureSchema(db) {
+  return (ready ||= (async () => {
+    for (const sql of [
+      "CREATE TABLE IF NOT EXISTS keys (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE NOT NULL, days INTEGER NOT NULL, max_devices INTEGER NOT NULL DEFAULT 1, disabled INTEGER NOT NULL DEFAULT 0, activated_at INTEGER)",
+      "CREATE TABLE IF NOT EXISTS devices (key_id INTEGER NOT NULL, device_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (key_id, device_id))",
+      "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT)",
+      "CREATE TABLE IF NOT EXISTS fails (ip TEXT PRIMARY KEY, count INTEGER, until INTEGER)",
+      "CREATE TABLE IF NOT EXISTS resellers (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, pass TEXT NOT NULL, balance INTEGER NOT NULL DEFAULT 0)",
+      "CREATE TABLE IF NOT EXISTS plans (id INTEGER PRIMARY KEY AUTOINCREMENT, hours INTEGER NOT NULL, price INTEGER NOT NULL, max_devices INTEGER NOT NULL DEFAULT 1)",
+    ]) await db.prepare(sql).run();
+    for (const col of ["hours INTEGER", "reseller_id INTEGER", "price INTEGER"]) {
+      try { await db.prepare("ALTER TABLE keys ADD COLUMN " + col).run(); }
+      catch (e) { if (!/duplicate column/i.test(e.message)) throw e; }
+    }
+  })().catch((e) => { ready = null; throw e; }));
+}
+// يحسب المحاولة قبل فحص كلمة السر حتى لا يتجاوز الحد بطلبات متزامنة
+async function tooMany(db, id) {
+  const now = Date.now();
+  const row = await db.prepare(
+    `INSERT INTO fails (ip, count, until) VALUES (?1, 1, ?2)
+     ON CONFLICT(ip) DO UPDATE SET count = CASE WHEN until > ?3 THEN count + 1 ELSE 1 END,
+       until = CASE WHEN until > ?3 AND count >= 5 THEN until ELSE ?2 END
+     RETURNING count`
+  ).bind(id, now + 9e5, now).first();
+  return row.count > 5;
+}
+const clearFails = (db, id) => db.prepare("DELETE FROM fails WHERE ip=?").bind(id).run();
 
 async function maintenance(db) {
   const row = await db.prepare("SELECT value FROM settings WHERE name='maintenance'").first();
   return row ? JSON.parse(row.value) : { global: false, versions: [] };
 }
-const inMaintenance = (m, version) => m.global || m.versions.includes(version);
-const expired = (k) => k.activated_at && Date.now() > k.activated_at + k.days * DAY;
 
 /* ---------- admin ---------- */
 async function adminLogin(request, env) {
   const db = env.DB;
   const ip = request.headers.get("CF-Connecting-IP") || "local";
-  const f = await db.prepare("SELECT count, until FROM fails WHERE ip=?").bind(ip).first();
-  if (f && f.count >= 5 && f.until > Date.now()) return json({ error: "too_many" }, 429);
-
   const { password, remember } = await request.json();
-  if ((await hmac(String(password), env.SECRET)) !== (await hmac(env.ADMIN_PASSWORD, env.SECRET))) {
-    const count = f && f.until > Date.now() ? f.count + 1 : 1;
-    await db.prepare("INSERT OR REPLACE INTO fails (ip, count, until) VALUES (?,?,?)").bind(ip, count, Date.now() + 9e5).run();
+  if (await tooMany(db, ip)) return json({ error: "too_many" }, 429);
+  if ((await hmac(String(password), env.SECRET)) !== (await hmac(env.ADMIN_PASSWORD, env.SECRET)))
     return json({ error: "wrong_password" }, 401);
-  }
-  await db.prepare("DELETE FROM fails WHERE ip=?").bind(ip).run();
+  await clearFails(db, ip);
   const exp = Date.now() + (remember ? 90 * DAY : DAY / 2);
   // تغيير كلمة السر يلغي كل الجلسات القديمة
   return json({ token: await sign({ r: "admin", exp }, env.SECRET + env.ADMIN_PASSWORD) });
 }
+
+const cleanName = (v) => {
+  const s = String(v || "").trim().toLowerCase();
+  if (!/^[a-z0-9_.-]{3,32}$/.test(s)) throw new Error("bad_username");
+  return s;
+};
+const cleanPass = (v) => {
+  const s = String(v || "");
+  if (s.length < 6 || s.length > 100) throw new Error("bad_pass");
+  return s;
+};
+const cents = (v) => int(Math.round(Number(v) * 100), 0, 1e11);
 
 async function admin(request, env, path, push) {
   const db = env.DB;
   const session = await verify(request, env.SECRET + env.ADMIN_PASSWORD);
   if (session?.r !== "admin") return json({ error: "unauthorized" }, 401);
   const method = request.method;
+  const ok = () => json({ ok: true });
 
   if (path === "/admin/state" && method === "GET") {
-    const { results } = await db.prepare(
-      `SELECT k.*, COUNT(d.device_id) AS devices FROM keys k
-       LEFT JOIN devices d ON d.key_id = k.id GROUP BY k.id ORDER BY k.id DESC`
+    const keys = await db.prepare(
+      `SELECT k.*, r.username AS reseller, (SELECT COUNT(*) FROM devices WHERE key_id = k.id) AS devices
+       FROM keys k LEFT JOIN resellers r ON r.id = k.reseller_id ORDER BY k.id DESC`
     ).all();
+    const resellers = await db.prepare(
+      `SELECT id, username, balance, (SELECT COUNT(*) FROM keys WHERE reseller_id = resellers.id) AS keys
+       FROM resellers ORDER BY id DESC`
+    ).all();
+    const plans = await db.prepare("SELECT id, hours, price, max_devices AS maxDevices FROM plans ORDER BY hours, max_devices").all();
     return json({
-      keys: results.map((k) => ({ id: k.id, key: k.key, days: k.days, maxDevices: k.max_devices, devices: k.devices, disabled: !!k.disabled, activatedAt: k.activated_at })),
+      keys: keys.results.map((k) => ({ id: k.id, key: k.key, hours: hoursOf(k), maxDevices: k.max_devices, devices: k.devices, disabled: !!k.disabled, activatedAt: k.activated_at, reseller: k.reseller })),
+      resellers: resellers.results,
+      plans: plans.results,
       maintenance: await maintenance(db),
     });
   }
 
   if (path === "/admin/keys" && method === "POST") {
     const b = await request.json();
-    const count = int(b.count, 1, 200), days = int(b.days, 1, 3650), max = int(b.maxDevices, 1, 100);
+    const count = int(b.count, 1, 200), hours = int(b.hours, 1, 87600), max = int(b.maxDevices, 1, 100);
     const keys = Array.from({ length: count }, newKey);
     // استعلام واحد مهما كان العدد
-    await db.prepare("INSERT INTO keys (key, days, max_devices) SELECT value, ?, ? FROM json_each(?)")
-      .bind(days, max, JSON.stringify(keys)).run();
+    await db.prepare("INSERT INTO keys (key, days, hours, max_devices) SELECT value, ?, ?, ? FROM json_each(?)")
+      .bind(Math.ceil(hours / 24), hours, max, JSON.stringify(keys)).run();
     return json({ keys: keys.map((key) => ({ key })) });
   }
 
   if (path === "/admin/keys" && method === "DELETE") {
     await db.batch([db.prepare("DELETE FROM devices"), db.prepare("DELETE FROM keys")]);
     push("all");
-    return json({ ok: true });
+    return ok();
   }
 
-  const m = path.match(/^\/admin\/keys\/(\d+)$/);
+  let m = path.match(/^\/admin\/keys\/(\d+)$/);
   if (m && method === "POST") {
     const id = Number(m[1]);
     const { action, value } = await request.json();
@@ -112,7 +163,56 @@ async function admin(request, env, path, push) {
       ]);
     } else return json({ error: "bad_action" }, 400);
     push("key_" + id);
-    return json({ ok: true });
+    return ok();
+  }
+
+  /* --- الموزعين --- */
+  m = path.match(/^\/admin\/resellers(?:\/(\d+))?$/);
+  if (m && method === "POST") {
+    const b = await request.json();
+    const id = m[1] ? Number(m[1]) : null;
+    try {
+      if (!id) {
+        await db.prepare("INSERT INTO resellers (username, pass) VALUES (?, ?)")
+          .bind(cleanName(b.username), await hashPassword(cleanPass(b.password))).run();
+      } else if (b.action === "edit") {
+        const pass = b.password ? await hashPassword(cleanPass(b.password)) : null;
+        await db.prepare("UPDATE resellers SET username = ?, pass = COALESCE(?, pass) WHERE id = ?")
+          .bind(cleanName(b.username), pass, id).run();
+      } else if (b.action === "add" || b.action === "sub") {
+        const amount = cents(b.amount);
+        if (!amount) throw new Error("bad_input");
+        await db.prepare("UPDATE resellers SET balance = MAX(0, balance + ?) WHERE id = ?")
+          .bind(b.action === "add" ? amount : -amount, id).run();
+      } else if (b.action === "zero") {
+        await db.prepare("UPDATE resellers SET balance = 0 WHERE id = ?").bind(id).run();
+      } else if (b.action === "delete") {
+        // مفاتيحه تبقى شغالة عند الزبائن
+        await db.batch([
+          db.prepare("UPDATE keys SET reseller_id = NULL WHERE reseller_id = ?").bind(id),
+          db.prepare("DELETE FROM resellers WHERE id = ?").bind(id),
+        ]);
+      } else return json({ error: "bad_action" }, 400);
+    } catch (e) {
+      if (/UNIQUE/i.test(e.message)) return json({ error: "name_taken" }, 409);
+      throw e;
+    }
+    return ok();
+  }
+
+  /* --- الأسعار --- */
+  m = path.match(/^\/admin\/plans(?:\/(\d+))?$/);
+  if (m && method === "POST") {
+    const b = await request.json();
+    const id = m[1] ? Number(m[1]) : null;
+    if (b.action === "delete") {
+      await db.prepare("DELETE FROM plans WHERE id = ?").bind(id).run();
+    } else {
+      const v = [int(b.hours, 1, 87600), cents(b.price), int(b.maxDevices, 1, 100)];
+      if (id) await db.prepare("UPDATE plans SET hours=?, price=?, max_devices=? WHERE id=?").bind(...v, id).run();
+      else await db.prepare("INSERT INTO plans (hours, price, max_devices) VALUES (?,?,?)").bind(...v).run();
+    }
+    return ok();
   }
 
   if (path === "/admin/maintenance" && method === "POST") {
@@ -120,7 +220,7 @@ async function admin(request, env, path, push) {
     const value = { global: !!b.global, versions: (b.versions || []).map(String).slice(0, 50) };
     await db.prepare("INSERT OR REPLACE INTO settings (name, value) VALUES ('maintenance', ?)").bind(JSON.stringify(value)).run();
     push("all");
-    return json({ ok: true });
+    return ok();
   }
   return json({ error: "not_found" }, 404);
 }
@@ -153,7 +253,7 @@ async function appApi(request, env) {
 
   if (!k) return out({ status: "error", message: "Invalid key" });
   if (k.disabled) return out({ status: "stopped", message: "Key stopped" });
-  if (expired(k)) return out({ status: "error", message: "Expired" });
+  if (k.activated_at && Date.now() > k.activated_at + hoursOf(k) * HOUR) return out({ status: "error", message: "Expired" });
 
   let used = k.used;
   if (!k.known) {
@@ -175,15 +275,19 @@ async function appApi(request, env) {
     const row = await db.prepare("SELECT activated_at FROM keys WHERE id=?").bind(k.id).first();
     start = row.activated_at;
   }
-  const expiry = start + k.days * DAY;
+  const expiry = start + hoursOf(k) * HOUR;
+  const remaining = Math.max(0, Math.floor((expiry - now) / 1000));
   return out({
+    // المفاتيح القصيرة يفحصها التطبيق عند وقت انتهائها
+    next_check: Math.max(60, Math.min(1800, remaining)),
     status: "success",
     message: "OK",
     topic: "key_" + k.id,
     server_timestamp: Math.floor(now / 1000),
     expiry_timestamp: Math.floor(expiry / 1000),
-    remaining_seconds: Math.max(0, Math.floor((expiry - now) / 1000)),
-    duration_days: k.days,
+    remaining_seconds: remaining,
+    duration_days: Math.ceil(hoursOf(k) / 24),
+    duration_hours: hoursOf(k),
     max_devices: k.max_devices,
     is_unlimited: false,
     devices_used: used,
@@ -198,14 +302,15 @@ export default {
     try {
       if (request.method === "GET" && path === "/") return new Response(PAGE, { headers: { "Content-Type": "text/html; charset=utf-8" } });
       if (!env.SECRET || !env.ADMIN_PASSWORD) return json({ error: "server_not_configured" }, 500);
+      await ensureSchema(env.DB);
       if (request.method === "POST" && path === "/admin/login") return await adminLogin(request, env);
       if (path.startsWith("/admin/")) return await admin(request, env, path, push);
       if (request.method === "POST" && path === "/api") return await appApi(request, env);
       return json({ error: "not_found" }, 404);
     } catch (e) {
       console.log(e.stack);
-      const bad = e.message === "bad_input" || e instanceof SyntaxError;
-      return json({ error: bad ? "bad_input" : "server_error" }, bad ? 400 : 500);
+      const bad = /^bad_/.test(e.message) || e instanceof SyntaxError;
+      return json({ error: bad ? (e instanceof SyntaxError ? "bad_input" : e.message) : "server_error" }, bad ? 400 : 500);
     }
   },
 };
@@ -248,4 +353,402 @@ async function pushTopic(env, topic) {
   if (!r.ok) throw new Error("send " + r.status + " " + (await r.text()));
 }
 
-const PAGE = "<!doctype html>\n<html lang=\"en\" dir=\"ltr\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta name=\"robots\" content=\"noindex\">\n<title>NX SFY Panel</title>\n<style>\n:root{--bg:#0a0818;--card:#1a1435;--field:#0e0a20;--line:#32275c;--p1:#8b5cf6;--p2:#6a3fe0;--silver:#e4e2f0;--muted:#a19cb8;--ok:#22c55e;--bad:#ef4444;--warn:#f59e0b}\n*{box-sizing:border-box;margin:0;padding:0}\n[hidden]{display:none!important}\nbody{min-height:100vh;background:radial-gradient(900px 420px at 50% -80px,#35205f 0,transparent 70%),var(--bg);color:var(--silver);font-family:system-ui,\"Segoe UI\",Roboto,Tahoma,sans-serif;padding:16px}\n.wrap{width:100%;max-width:1200px;margin:0 auto;display:grid;gap:16px}\nheader{display:flex;align-items:center;gap:14px;flex-wrap:wrap}\n.logo{width:96px;height:60px;border-radius:14px;background:var(--field);border:1px solid var(--line);box-shadow:0 0 24px #8b5cf655;display:grid;place-items:center;overflow:hidden;cursor:pointer;color:var(--muted);font-size:12px}\n.logo img{width:100%;height:100%;object-fit:cover}\n.brand{flex:1}\nh1{font-size:30px;letter-spacing:5px;background:linear-gradient(#fff,#a9a5bd);-webkit-background-clip:text;background-clip:text;color:transparent;filter:drop-shadow(0 0 8px #cfc8ff66)}\nh2{font-size:18px;margin-bottom:14px}\nsmall,.muted{color:var(--muted)}\n.card{background:linear-gradient(160deg,#1d1640,#151030);border:1px solid var(--line);border-radius:22px;padding:20px;box-shadow:0 10px 30px #0006,inset 0 1px 0 #ffffff14}\nlabel{display:block;color:var(--muted);font-size:13px;margin:10px 0 6px}\ninput:not([type=checkbox]),select{width:100%;background:var(--field);border:1px solid var(--line);color:var(--silver);border-radius:14px;padding:13px;font-size:15px;outline:0}\ninput:focus,textarea:focus{border-color:var(--p1);box-shadow:0 0 0 3px #8b5cf633}\nbutton{cursor:pointer;border:1px solid var(--line);background:#ffffff0a;color:var(--silver);border-radius:12px;padding:10px 14px;font:inherit;font-weight:600}\nbutton:disabled{opacity:.5}\n.primary{border:0;background:linear-gradient(135deg,var(--p1),var(--p2));color:#fff;box-shadow:0 8px 24px #7c4dff55}\n.full{width:100%;margin-top:14px;padding:14px}\n.ok{background:#22c55e22;border-color:#22c55e66;color:#86efac}\n.bad{background:#ef444422;border-color:#ef444466;color:#fca5a5}\n.warn{background:#f59e0b22;border-color:#f59e0b66;color:#fcd34d}\n.check{display:flex;gap:10px;align-items:center;margin-top:14px;font-size:14px}\n.check input{width:22px;height:22px;accent-color:var(--p1)}\n#login{max-width:460px;margin:8vh auto 0}\n.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}\n.stat{padding:16px;border-radius:18px}\n.stat b{display:block;font-size:28px}\n.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:16px;align-items:start}\n.three{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}\ntextarea{width:100%;height:150px;margin-top:14px;background:var(--field);color:var(--silver);border:1px solid var(--line);border-radius:14px;padding:12px;font:14px monospace;direction:ltr;outline:0}\n.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}\n.row.between{justify-content:space-between}\n.badge{font-size:12px;padding:4px 10px;border-radius:99px;border:1px solid}\n.keys{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:12px;margin-top:14px}\n.key{background:var(--field);border:1px solid var(--line);border-radius:16px;padding:14px;display:grid;gap:10px}\n.key code{font-size:15px;direction:ltr;word-break:break-all;color:#fff}\n.key button{padding:7px 10px;font-size:13px}\n.active{color:#86efac}.pending{color:#c4b5fd}.disabled{color:#fcd34d}.expired{color:#fca5a5}\n#toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--p2);color:#fff;padding:12px 18px;border-radius:12px}\ndialog{margin:auto;background:var(--card);color:var(--silver);border:1px solid var(--line);border-radius:18px;padding:22px;max-width:340px}\ndialog::backdrop{background:#000a}\n</style>\n</head>\n<body>\n<div class=\"wrap\">\n  <header>\n    <div class=\"logo\" id=\"logo\" title=\"Logo\"><span data-t=\"logo\">Logo</span></div>\n    <input type=\"file\" id=\"logoFile\" accept=\"image/*\" hidden>\n    <div class=\"brand\"><h1>NX SFY</h1><small data-t=\"subtitle\"></small></div>\n    <button id=\"lang\">العربية</button>\n    <button id=\"logout\" data-t=\"logout\" hidden></button>\n  </header>\n\n  <form class=\"card\" id=\"login\">\n    <h2 data-t=\"signin\"></h2>\n    <label data-t=\"password\"></label>\n    <input type=\"password\" id=\"pass\" autocomplete=\"current-password\" required>\n    <div class=\"check\"><input type=\"checkbox\" id=\"remember\" checked><span data-t=\"remember\"></span></div>\n    <button class=\"primary full\" data-t=\"enter\"></button>\n    <p class=\"muted\" id=\"demoNote\" data-t=\"demo\" style=\"margin-top:12px;font-size:13px\"></p>\n  </form>\n\n  <main id=\"app\" class=\"wrap\" hidden>\n    <section class=\"stats\" id=\"stats\"></section>\n    <div class=\"two\">\n      <form class=\"card\" id=\"gen\">\n        <h2 data-t=\"generate\"></h2>\n        <div class=\"three\">\n          <div><label data-t=\"count\"></label><input type=\"number\" id=\"count\" min=\"1\" max=\"200\" value=\"1\" required></div>\n          <div><label data-t=\"days\"></label><input type=\"number\" id=\"days\" min=\"1\" max=\"3650\" value=\"30\" required></div>\n          <div><label data-t=\"devices\"></label><input type=\"number\" id=\"devices\" min=\"1\" max=\"100\" value=\"1\" required></div>\n        </div>\n        <button class=\"primary full\" data-t=\"create\"></button>\n        <textarea id=\"newKeys\" readonly></textarea>\n        <button type=\"button\" class=\"full\" id=\"copyNew\" data-t=\"copyAll\"></button>\n      </form>\n      <div class=\"wrap\">\n        <section class=\"card\">\n          <div class=\"row between\"><h2 data-t=\"globalM\"></h2><span class=\"badge\" id=\"gBadge\"></span></div>\n          <div class=\"row\"><button class=\"ok\" id=\"gOn\" data-t=\"on\"></button><button class=\"bad\" id=\"gOff\" data-t=\"off\"></button></div>\n        </section>\n        <form class=\"card\" id=\"verForm\">\n          <h2 data-t=\"versionM\"></h2>\n          <label data-t=\"versionLabel\"></label>\n          <input id=\"ver\" placeholder=\"1\" inputmode=\"numeric\" pattern=\"[0-9]*\" required maxlength=\"9\">\n          <button class=\"primary full\" data-t=\"addVer\"></button>\n          <div class=\"row\" id=\"vers\" style=\"margin-top:12px\"></div>\n        </form>\n      </div>\n    </div>\n    <section class=\"card\">\n      <div class=\"row between\"><h2 data-t=\"allKeys\"></h2><button id=\"toggleList\"></button></div>\n      <input id=\"search\">\n      <div id=\"listBox\">\n        <div class=\"keys\" id=\"keys\"></div>\n        <button class=\"full\" id=\"more\" data-t=\"more\"></button>\n      </div>\n    </section>\n    <section class=\"card\" style=\"border-color:#ef444455\">\n      <h2 data-t=\"danger\"></h2>\n      <button class=\"bad\" id=\"wipe\" data-t=\"wipe\"></button>\n    </section>\n  </main>\n</div>\n<div id=\"toast\" hidden></div>\n<dialog id=\"dlg\"><p id=\"dlgText\"></p><form method=\"dialog\" class=\"row\" style=\"margin-top:18px\"><button value=\"yes\" class=\"bad\" data-t=\"yes\"></button><button value=\"no\" data-t=\"no\"></button></form></dialog>\n\n<script>\n// من ملف محلي = وضع تجريبي، ومن السيرفر = وضع حقيقي\nconst API_BASE = location.protocol === \"file:\" ? \"\" : location.origin;\nconst LOGO_URL = \"https://raw.githubusercontent.com/bazriadem57-png/redtmsystem/main/server/public/logo.png\"; // رابط صورة الشعار (اختياري)\n\nconst T = {\nen:{logo:\"Logo\",subtitle:\"License control panel\",logout:\"Log out\",signin:\"Sign in\",password:\"Password\",remember:\"Remember me (stay signed in)\",enter:\"Enter\",demo:\"Demo mode: any password works and data stays in this browser.\",generate:\"Generate keys\",count:\"Count\",days:\"Days\",devices:\"Devices\",create:\"Create keys\",copyAll:\"Copy all new keys\",globalM:\"Global maintenance\",on:\"Enable\",off:\"Disable\",isOn:\"ON\",isOff:\"OFF\",versionM:\"Version block\",versionLabel:\"App version code\",addVer:\"Put version in maintenance\",allKeys:\"All keys\",show:\"Show list\",hide:\"Hide list\",search:\"Search a key...\",more:\"Show more\",danger:\"Danger zone\",wipe:\"Delete all keys\",yes:\"Confirm\",no:\"Cancel\",total:\"Total\",active:\"Active\",pending:\"Pending\",disabled:\"Stopped\",expired:\"Expired\",copy:\"Copy\",stop:\"Stop\",start:\"Activate\",reset:\"Reset\",del:\"Delete\",qDel:\"Delete this key permanently?\",qWipe:\"Delete ALL keys permanently?\",qReset:\"Unlink all devices from this key?\",qGlobal:\"Put ALL versions in maintenance?\",copied:\"Copied\",done:\"Done\",fail:\"Request failed\",empty:\"No keys\",left:\"days left\"},\nar:{logo:\"الشعار\",subtitle:\"لوحة التحكم بالتراخيص\",logout:\"خروج\",signin:\"تسجيل الدخول\",password:\"كلمة المرور\",remember:\"تذكرني (أبقى متصلا)\",enter:\"دخول\",demo:\"وضع تجريبي: أي كلمة مرور تدخل، والبيانات تبقى في هذا المتصفح.\",generate:\"توليد المفاتيح\",count:\"العدد\",days:\"الأيام\",devices:\"الأجهزة\",create:\"إنشاء مفاتيح\",copyAll:\"نسخ كل المفاتيح الجديدة\",globalM:\"الصيانة العامة\",on:\"تفعيل\",off:\"إيقاف\",isOn:\"مفعلة\",isOff:\"متوقفة\",versionM:\"حظر النسخ\",versionLabel:\"رقم النسخة (version code)\",addVer:\"وضع النسخة في الصيانة\",allKeys:\"كل المفاتيح\",show:\"إظهار القائمة\",hide:\"إخفاء القائمة\",search:\"ابحث عن مفتاح...\",more:\"عرض المزيد\",danger:\"منطقة الخطر\",wipe:\"حذف جميع المفاتيح\",yes:\"تأكيد\",no:\"إلغاء\",total:\"الإجمالي\",active:\"نشطة\",pending:\"بانتظار التفعيل\",disabled:\"موقوفة\",expired:\"منتهية\",copy:\"نسخ\",stop:\"إيقاف\",start:\"تفعيل\",reset:\"تصفير\",del:\"حذف\",qDel:\"حذف هذا المفتاح نهائيا؟\",qWipe:\"حذف كل المفاتيح نهائيا؟\",qReset:\"فك ربط كل الأجهزة من هذا المفتاح؟\",qGlobal:\"وضع كل النسخ في الصيانة؟\",copied:\"تم النسخ\",done:\"تم\",fail:\"فشل الطلب\",empty:\"لا توجد مفاتيح\",left:\"يوم متبقي\"}\n};\n\nconst $ = id => document.getElementById(id);\nconst store = {\n  get(k){try{return localStorage.getItem(k)||sessionStorage.getItem(k)}catch(e){return null}},\n  set(k,v,keep=true){try{(keep?localStorage:sessionStorage).setItem(k,v)}catch(e){}},\n  del(k){try{localStorage.removeItem(k);sessionStorage.removeItem(k)}catch(e){}}\n};\nlet lang = store.get(\"lang\")||\"en\", token = store.get(\"token\"), listOpen = true, limit = 30;\nlet data = {keys:[],maintenance:{global:false,versions:[]}};\nconst t = k => T[lang][k];\n\n/* ---------- API ---------- */\nasync function api(method,path,body){\n  if(!API_BASE) return demo(method,path,body);\n  const r = await fetch(API_BASE+path,{method,headers:{\"Content-Type\":\"application/json\",...(token&&{Authorization:\"Bearer \"+token})},body:body&&JSON.stringify(body)});\n  if(r.status===401 && path!==\"/admin/login\") signOut();\n  if(!r.ok) throw new Error(r.status);\n  return r.json();\n}\nfunction newKey(){\n  const A=\"ABCDEFGHJKLMNPQRSTUVWXYZ23456789\";\n  const s=[...crypto.getRandomValues(new Uint8Array(16))].map(n=>A[n%32]).join(\"\");\n  return \"NX-\"+s.match(/.{4}/g).join(\"-\");\n}\nfunction demo(method,path,body){\n  if(path===\"/admin/login\") return {token:\"demo\"};\n  let db; try{db=JSON.parse(store.get(\"demo\"))}catch(e){}\n  db = db || structuredClone(data);\n  let out = {};\n  if(path===\"/admin/state\") return db;\n  if(path===\"/admin/keys\" && method===\"POST\"){\n    const made = Array.from({length:body.count},()=>({id:newKey(),key:\"\",days:body.days,maxDevices:body.maxDevices,devices:0,disabled:false,activatedAt:null}));\n    made.forEach(k=>k.key=k.id); db.keys.unshift(...made); out={keys:made};\n  } else if(path===\"/admin/keys\") db.keys=[];\n  else if(path===\"/admin/maintenance\") db.maintenance=body;\n  else {\n    const id=path.split(\"/\").pop(), k=db.keys.find(x=>x.id===id);\n    if(body.action===\"toggle\") k.disabled=!k.disabled;\n    if(body.action===\"reset\") k.devices=0;\n    if(body.action===\"devices\") k.maxDevices=Math.max(1,k.maxDevices+body.value);\n    if(body.action===\"delete\") db.keys=db.keys.filter(x=>x!==k);\n  }\n  store.set(\"demo\",JSON.stringify(db));\n  return out;\n}\n\n/* ---------- UI ---------- */\nfunction toast(m){const e=$(\"toast\");e.textContent=m;e.hidden=false;clearTimeout(e.t);e.t=setTimeout(()=>e.hidden=true,2000)}\nfunction ask(msg){\n  return new Promise(res=>{const d=$(\"dlg\");$(\"dlgText\").textContent=msg;d.returnValue=\"no\";d.onclose=()=>res(d.returnValue===\"yes\");d.showModal()});\n}\nasync function copy(text){\n  if(!text) return;\n  try{await navigator.clipboard.writeText(text);toast(t(\"copied\"))}\n  catch(e){const a=document.createElement(\"textarea\");a.value=text;document.body.append(a);a.select();document.execCommand(\"copy\");a.remove();toast(t(\"copied\"))}\n}\nfunction el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}\nfunction btn(text,cls,fn){const b=el(\"button\",cls,text);b.type=\"button\";b.onclick=fn;return b}\nconst statusOf = k => k.disabled?\"disabled\":!k.activatedAt?\"pending\":Date.now()>k.activatedAt+k.days*864e5?\"expired\":\"active\";\n\nasync function load(){data=await api(\"GET\",\"/admin/state\");render()}\nasync function act(method,path,body){\n  try{const r=await api(method,path,body);await load();toast(t(\"done\"));return r}\n  catch(e){toast(t(\"fail\"))}\n}\n\nfunction render(){\n  document.documentElement.lang=lang;\n  document.documentElement.dir=lang===\"ar\"?\"rtl\":\"ltr\";\n  document.querySelectorAll(\"[data-t]\").forEach(e=>{if(e.dataset.t!==\"logo\"||e.isConnected)e.textContent=t(e.dataset.t)});\n  $(\"lang\").textContent=lang===\"ar\"?\"English\":\"العربية\";\n  $(\"search\").placeholder=t(\"search\");\n  $(\"toggleList\").textContent=t(listOpen?\"hide\":\"show\");\n  $(\"demoNote\").hidden=!!API_BASE;\n  $(\"login\").hidden=!!token; $(\"app\").hidden=!token; $(\"logout\").hidden=!token;\n  if(!token) return;\n\n  $(\"stats\").replaceChildren(...[\"total\",\"active\",\"pending\",\"disabled\",\"expired\"].map(s=>{\n    const c=el(\"div\",\"card stat\");\n    c.append(el(\"span\",\"muted\",t(s)),el(\"b\",s,s===\"total\"?data.keys.length:data.keys.filter(k=>statusOf(k)===s).length));\n    return c;\n  }));\n\n  const g=data.maintenance.global, b=$(\"gBadge\");\n  b.textContent=t(g?\"isOn\":\"isOff\"); b.className=\"badge \"+(g?\"expired\":\"active\");\n  $(\"vers\").replaceChildren(...data.maintenance.versions.map(v=>btn(v+\"  ✕\",\"warn\",()=>setM(g,data.maintenance.versions.filter(x=>x!==v)))));\n\n  $(\"listBox\").hidden=!listOpen;\n  const q=$(\"search\").value.trim().toUpperCase();\n  const found=data.keys.filter(k=>k.key.toUpperCase().includes(q));\n  $(\"more\").hidden=found.length<=limit;\n  $(\"keys\").replaceChildren(...found.slice(0,limit).map(keyCard));\n  if(!found.length) $(\"keys\").append(el(\"p\",\"muted\",t(\"empty\")));\n}\n\nfunction keyCard(k){\n  const c=el(\"div\",\"key\"), s=statusOf(k), path=\"/admin/keys/\"+encodeURIComponent(k.id);\n  const top=el(\"div\",\"row between\"); top.append(el(\"code\",\"\",k.key),el(\"span\",\"badge \"+s,t(s)));\n  const left=k.activatedAt?Math.max(0,Math.ceil((k.activatedAt+k.days*864e5-Date.now())/864e5)):k.days;\n  const info=el(\"small\",\"\",`${t(\"devices\")}: ${k.devices}/${k.maxDevices}  •  ${left} ${t(\"left\")}`);\n  const acts=el(\"div\",\"row\");\n  acts.append(\n    btn(t(\"copy\"),\"\",()=>copy(k.key)),\n    btn(t(k.disabled?\"start\":\"stop\"),k.disabled?\"ok\":\"warn\",()=>act(\"POST\",path,{action:\"toggle\"})),\n    btn(t(\"reset\"),\"\",async()=>await ask(t(\"qReset\"))&&act(\"POST\",path,{action:\"reset\"})),\n    btn(\"+ 📱\",\"\",()=>act(\"POST\",path,{action:\"devices\",value:1})),\n    btn(\"− 📱\",\"\",()=>act(\"POST\",path,{action:\"devices\",value:-1})),\n    btn(t(\"del\"),\"bad\",async()=>await ask(t(\"qDel\"))&&act(\"POST\",path,{action:\"delete\"}))\n  );\n  c.append(top,info,acts);\n  return c;\n}\n\nconst setM=(global,versions)=>act(\"POST\",\"/admin/maintenance\",{global,versions});\nfunction signOut(){token=null;store.del(\"token\");render()}\nfunction setLogo(src){if(!src)return;const i=el(\"img\");i.src=src;i.alt=\"logo\";$(\"logo\").replaceChildren(i)}\n\n$(\"login\").onsubmit=async e=>{\n  e.preventDefault();\n  try{\n    const keep=$(\"remember\").checked;\n    const r=await api(\"POST\",\"/admin/login\",{password:$(\"pass\").value,remember:keep});\n    token=r.token; store.set(\"token\",token,keep); $(\"pass\").value=\"\"; await load();\n  }catch(err){toast(t(\"fail\"))}\n};\n$(\"gen\").onsubmit=async e=>{\n  e.preventDefault();\n  const b=e.submitter; b.disabled=true;\n  const r=await act(\"POST\",\"/admin/keys\",{count:+$(\"count\").value,days:+$(\"days\").value,maxDevices:+$(\"devices\").value});\n  if(r) $(\"newKeys\").value=r.keys.map(k=>k.key).join(\"\\n\");\n  b.disabled=false;\n};\n$(\"verForm\").onsubmit=e=>{\n  e.preventDefault();\n  const v=$(\"ver\").value.trim(); $(\"ver\").value=\"\";\n  if(v) setM(data.maintenance.global,[...new Set([...data.maintenance.versions,v])]);\n};\n$(\"copyNew\").onclick=()=>copy($(\"newKeys\").value);\n$(\"gOn\").onclick=async()=>await ask(t(\"qGlobal\"))&&setM(true,data.maintenance.versions);\n$(\"gOff\").onclick=()=>setM(false,data.maintenance.versions);\n$(\"toggleList\").onclick=()=>{listOpen=!listOpen;render()};\n$(\"search\").oninput=()=>{limit=30;listOpen=true;render()};\n$(\"more\").onclick=()=>{limit+=30;render()};\n$(\"wipe\").onclick=async()=>await ask(t(\"qWipe\"))&&act(\"DELETE\",\"/admin/keys\");\n$(\"lang\").onclick=()=>{lang=lang===\"en\"?\"ar\":\"en\";store.set(\"lang\",lang);render()};\n$(\"logout\").onclick=signOut;\n$(\"logo\").onclick=()=>$(\"logoFile\").click();\n$(\"logoFile\").onchange=e=>{\n  const f=e.target.files[0]; if(!f) return;\n  const r=new FileReader(); r.onload=()=>{setLogo(r.result);store.set(\"logo\",r.result)}; r.readAsDataURL(f);\n};\n\nsetLogo(store.get(\"logo\")||LOGO_URL);\nrender();\nif(token) load().catch(()=>toast(t(\"fail\")));\n</script>\n</body>\n</html>\n";
+const PAGE = String.raw`<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>NX SFY Panel</title>
+<style>
+:root{--bg:#0a0818;--card:#1a1435;--field:#0e0a20;--line:#32275c;--p1:#8b5cf6;--p2:#6a3fe0;--silver:#e4e2f0;--muted:#a19cb8;--ok:#22c55e;--bad:#ef4444;--warn:#f59e0b}
+*{box-sizing:border-box;margin:0;padding:0}
+[hidden]{display:none!important}
+body{min-height:100vh;background:radial-gradient(900px 420px at 50% -80px,#35205f 0,transparent 70%),var(--bg);color:var(--silver);font-family:system-ui,"Segoe UI",Roboto,Tahoma,sans-serif;padding:16px}
+.wrap{width:100%;max-width:1200px;margin:0 auto;display:grid;gap:16px}
+header{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.logo{width:96px;height:60px;border-radius:14px;background:var(--field);border:1px solid var(--line);box-shadow:0 0 24px #8b5cf655;display:grid;place-items:center;overflow:hidden;cursor:pointer;color:var(--muted);font-size:12px}
+.logo img{width:100%;height:100%;object-fit:cover}
+.brand{flex:1}
+h1{font-size:30px;letter-spacing:5px;background:linear-gradient(#fff,#a9a5bd);-webkit-background-clip:text;background-clip:text;color:transparent;filter:drop-shadow(0 0 8px #cfc8ff66)}
+h2{font-size:18px;margin-bottom:14px}
+small,.muted{color:var(--muted)}
+.card{background:linear-gradient(160deg,#1d1640,#151030);border:1px solid var(--line);border-radius:22px;padding:20px;box-shadow:0 10px 30px #0006,inset 0 1px 0 #ffffff14}
+label{display:block;color:var(--muted);font-size:13px;margin:10px 0 6px}
+input:not([type=checkbox]),select{width:100%;background:var(--field);border:1px solid var(--line);color:var(--silver);border-radius:14px;padding:13px;font-size:15px;outline:0}
+input:focus,textarea:focus{border-color:var(--p1);box-shadow:0 0 0 3px #8b5cf633}
+button{cursor:pointer;border:1px solid var(--line);background:#ffffff0a;color:var(--silver);border-radius:12px;padding:10px 14px;font:inherit;font-weight:600}
+button:disabled{opacity:.5}
+.primary{border:0;background:linear-gradient(135deg,var(--p1),var(--p2));color:#fff;box-shadow:0 8px 24px #7c4dff55}
+.full{width:100%;margin-top:14px;padding:14px}
+.ok{background:#22c55e22;border-color:#22c55e66;color:#86efac}
+.bad{background:#ef444422;border-color:#ef444466;color:#fca5a5}
+.warn{background:#f59e0b22;border-color:#f59e0b66;color:#fcd34d}
+.check{display:flex;gap:10px;align-items:center;margin-top:14px;font-size:14px}
+.check input{width:22px;height:22px;accent-color:var(--p1)}
+#login{max-width:460px;margin:8vh auto 0}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.stat{padding:16px;border-radius:18px}
+.stat b{display:block;font-size:28px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:16px;align-items:start}
+.three{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+textarea{width:100%;height:150px;margin-top:14px;background:var(--field);color:var(--silver);border:1px solid var(--line);border-radius:14px;padding:12px;font:14px monospace;direction:ltr;outline:0}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.row.between{justify-content:space-between}
+.badge{font-size:12px;padding:4px 10px;border-radius:99px;border:1px solid}
+.keys{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:12px;margin-top:14px}
+.key{background:var(--field);border:1px solid var(--line);border-radius:16px;padding:14px;display:grid;gap:10px}
+.key code{font-size:15px;direction:ltr;word-break:break-all;color:#fff}
+.key button{padding:7px 10px;font-size:13px}
+.active{color:#86efac}.pending{color:#c4b5fd}.disabled{color:#fcd34d}.expired{color:#fca5a5}
+#toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--p2);color:#fff;padding:12px 18px;border-radius:12px}
+dialog{margin:auto;background:var(--card);color:var(--silver);border:1px solid var(--line);border-radius:18px;padding:22px;max-width:340px}
+dialog::backdrop{background:#000a}
+
+.wide{grid-column:1/-1}
+.layout{display:grid;grid-template-columns:220px minmax(0,1fr);gap:16px;align-items:start}
+#side{display:grid;gap:8px;position:sticky;top:16px}
+#side button{text-align:start;padding:13px 16px}
+#side button.on{background:linear-gradient(135deg,var(--p1),var(--p2));border-color:transparent;color:#fff}
+#menu,#shade{display:none}
+.page{display:grid;gap:16px;min-width:0}
+.money{direction:ltr;unicode-bidi:isolate;font-weight:700;color:#86efac}
+.inline{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+@media(max-width:820px){
+ .layout{grid-template-columns:1fr}
+ #menu{display:block}
+ #side{position:fixed;z-index:5;top:0;bottom:0;inset-inline-start:0;width:240px;align-content:start;padding:20px 14px;background:var(--card);border-inline-end:1px solid var(--line);visibility:hidden}
+ #side.open{visibility:visible}
+ #shade.open{display:block;position:fixed;inset:0;background:#000a;z-index:4}
+}
+@media(max-width:420px){.three{grid-template-columns:1fr}header{gap:8px}header button{padding:8px 10px;font-size:13px}h1{font-size:19px;letter-spacing:2px;white-space:nowrap}.brand{min-width:0}.logo{width:48px;height:38px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <button id="menu" type="button" hidden aria-label="menu">☰</button>
+  <div class="logo" id="logo"><span data-t="logo"></span></div>
+  <div class="brand"><h1>NX SFY</h1><small data-t="subtitle"></small></div>
+  <button id="lang" type="button"></button>
+  <button id="logout" type="button" data-t="logout" hidden></button>
+</header>
+<form class="card" id="login">
+  <h2 data-t="signin"></h2>
+  <label data-t="password"></label>
+  <input type="password" id="pass" autocomplete="current-password" required>
+  <div class="check"><input type="checkbox" id="remember" checked><span data-t="remember"></span></div>
+  <button class="primary full" data-t="enter"></button>
+</form>
+
+<div id="app" class="layout" hidden>
+  <div id="shade"></div>
+  <nav id="side">
+    <button type="button" data-page="keys" data-t="navKeys"></button>
+    <button type="button" data-page="resellers" data-t="navResellers"></button>
+    <button type="button" data-page="plans" data-t="navPlans"></button>
+    <button type="button" data-page="maint" data-t="navMaint"></button>
+  </nav>
+  <main>
+    <div class="page" id="p-keys">
+      <section class="stats" id="stats"></section>
+      <form class="card" id="gen">
+        <h2 data-t="generate"></h2>
+        <div class="inline">
+          <div><label data-t="durationL"></label><input type="number" id="dur" min="1" value="30" required></div>
+          <div><label data-t="unit"></label><select id="unit"><option value="24" data-t="dayU"></option><option value="1" data-t="hourU"></option></select></div>
+          <div><label data-t="count"></label><input type="number" id="count" min="1" max="200" value="1" required></div>
+          <div><label data-t="devices"></label><input type="number" id="devices" min="1" max="100" value="1" required></div>
+        </div>
+        <button class="primary full" data-t="create"></button>
+        <textarea id="newKeys" readonly></textarea>
+        <button type="button" class="full" id="copyNew" data-t="copyAll"></button>
+      </form>
+      <section class="card">
+        <h2 data-t="allKeys"></h2>
+        <input id="search">
+        <div class="keys" id="keys"></div>
+        <button type="button" class="full" id="more" data-t="more"></button>
+      </section>
+      <section class="card" style="border-color:#ef444455">
+        <h2 data-t="danger"></h2>
+        <button type="button" class="bad" id="wipe" data-t="wipe"></button>
+      </section>
+    </div>
+
+    <div class="page" id="p-resellers" hidden>
+      <form class="card" id="resForm">
+        <h2 id="resTitle"></h2>
+        <label data-t="username"></label>
+        <input id="rUser" dir="ltr" autocomplete="off" autocapitalize="none" minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]+" required>
+        <small data-t="userHint"></small>
+        <label id="rPassLabel"></label>
+        <input id="rPass" dir="ltr" type="text" autocomplete="off" autocapitalize="none" minlength="6" maxlength="100">
+        <button class="primary full" id="resSave"></button>
+        <button type="button" class="full" id="resCancel" data-t="no" hidden></button>
+      </form>
+      <section class="card">
+        <h2 data-t="resList"></h2>
+        <div class="keys" id="resellers"></div>
+      </section>
+    </div>
+
+    <div class="page" id="p-plans" hidden>
+      <form class="card" id="planForm">
+        <h2 id="planTitle"></h2>
+        <div class="inline">
+          <div><label data-t="durationL"></label><input type="number" id="pDur" min="1" value="6" required></div>
+          <div><label data-t="unit"></label><select id="pUnit"><option value="1" data-t="hourU"></option><option value="24" data-t="dayU"></option></select></div>
+          <div><label data-t="price"></label><input type="number" id="pPrice" min="0" step="0.01" required></div>
+          <div><label data-t="devices"></label><input type="number" id="pDev" min="1" max="100" value="1" required></div>
+        </div>
+        <button class="primary full" id="planSave"></button>
+        <button type="button" class="full" id="planCancel" data-t="no" hidden></button>
+      </form>
+      <section class="card">
+        <h2 data-t="planList"></h2>
+        <div class="keys" id="plans"></div>
+      </section>
+    </div>
+
+    <div class="page" id="p-maint" hidden>
+      <section class="card">
+        <div class="row between"><h2 data-t="globalM"></h2><span class="badge" id="gBadge"></span></div>
+        <div class="row"><button type="button" class="ok" id="gOn" data-t="on"></button><button type="button" class="bad" id="gOff" data-t="off"></button></div>
+      </section>
+      <form class="card" id="verForm">
+        <h2 data-t="versionM"></h2>
+        <label data-t="versionLabel"></label>
+        <input id="ver" placeholder="1" inputmode="numeric" pattern="[0-9]*" required maxlength="9">
+        <button class="primary full" data-t="addVer"></button>
+        <div class="row" id="vers" style="margin-top:12px"></div>
+      </form>
+    </div>
+  </main>
+</div>
+</div>
+<div id="toast" hidden></div>
+<dialog id="dlg"><p id="dlgText"></p><form method="dialog" class="row" style="margin-top:18px"><button value="yes" class="bad" data-t="yes"></button><button value="no" data-t="no"></button></form></dialog>
+<script>
+const TOKEN="token";
+const T={"en": {"logo": "Logo", "logout": "Log out", "signin": "Sign in", "password": "Password", "username": "Username", "enter": "Enter", "copy": "Copy", "copied": "Copied", "done": "Done", "fail": "Request failed", "yes": "Confirm", "no": "Cancel", "total": "Total", "active": "Active", "pending": "Pending", "disabled": "Stopped", "expired": "Expired", "dayU": "days", "hourU": "hours", "minU": "min", "left": "left", "devices": "Devices", "count": "Count", "copyAll": "Copy all new keys", "search": "Search a key...", "more": "Show more", "empty": "Nothing here yet", "too_many": "Too many attempts, wait 15 minutes", "wrong_password": "Wrong login details", "price": "Price", "balance": "Balance", "subtitle": "License control panel", "remember": "Remember me (stay signed in)", "navKeys": "Keys", "navResellers": "Resellers", "navPlans": "Prices", "navMaint": "Maintenance", "generate": "Generate keys", "durationL": "Duration", "unit": "Unit", "create": "Create keys", "allKeys": "All keys", "danger": "Danger zone", "wipe": "Delete all keys", "globalM": "Global maintenance", "on": "Enable", "off": "Disable", "isOn": "ON", "isOff": "OFF", "versionM": "Version block", "versionLabel": "App version code", "addVer": "Put version in maintenance", "stop": "Stop", "start": "Activate", "reset": "Reset", "del": "Delete", "qDel": "Delete this key permanently?", "qWipe": "Delete ALL keys, including resellers' keys?", "qReset": "Unlink all devices from this key?", "qGlobal": "Put ALL versions in maintenance?", "by": "Reseller", "newRes": "New reseller", "editRes": "Edit reseller", "userHint": "English letters and numbers, 3 or more", "newPass": "New password (empty = no change)", "passHint": "Password (6 or more)", "save": "Save", "add": "Create", "edit": "Edit", "resList": "Reseller accounts", "amount": "Amount", "plus": "Add balance", "minus": "Deduct", "zero": "Zero balance", "keysMade": "Keys made", "qDelRes": "Delete this reseller account? Keys already made keep working.", "qZero": "Set this reseller's balance to zero?", "name_taken": "Username already used", "bad_username": "Invalid username", "bad_pass": "Password needs 6 characters or more", "newPlan": "New price", "editPlan": "Edit price", "planList": "Current prices", "qDelPlan": "Delete this price?"}, "ar": {"logo": "الشعار", "logout": "خروج", "signin": "تسجيل الدخول", "password": "كلمة المرور", "username": "اسم المستخدم", "enter": "دخول", "copy": "نسخ", "copied": "تم النسخ", "done": "تم", "fail": "فشل الطلب", "yes": "تأكيد", "no": "إلغاء", "total": "الإجمالي", "active": "نشطة", "pending": "بانتظار التفعيل", "disabled": "موقوفة", "expired": "منتهية", "dayU": "يوم", "hourU": "ساعة", "minU": "دقيقة", "left": "متبقي", "devices": "الأجهزة", "count": "العدد", "copyAll": "نسخ كل المفاتيح الجديدة", "search": "ابحث عن مفتاح...", "more": "عرض المزيد", "empty": "لا يوجد شيء بعد", "too_many": "محاولات كثيرة، انتظر 15 دقيقة", "wrong_password": "بيانات الدخول غلط", "price": "السعر", "balance": "الرصيد", "subtitle": "لوحة التحكم بالتراخيص", "remember": "تذكرني (أبقى متصلا)", "navKeys": "المفاتيح", "navResellers": "الموزعين", "navPlans": "الأسعار", "navMaint": "الصيانة", "generate": "توليد المفاتيح", "durationL": "المدة", "unit": "الوحدة", "create": "إنشاء مفاتيح", "allKeys": "كل المفاتيح", "danger": "منطقة الخطر", "wipe": "حذف جميع المفاتيح", "globalM": "الصيانة العامة", "on": "تفعيل", "off": "إيقاف", "isOn": "مفعلة", "isOff": "متوقفة", "versionM": "حظر النسخ", "versionLabel": "رقم النسخة (version code)", "addVer": "وضع النسخة في الصيانة", "stop": "إيقاف", "start": "تفعيل", "reset": "تصفير", "del": "حذف", "qDel": "حذف هذا المفتاح نهائيا؟", "qWipe": "حذف كل المفاتيح نهائيا، ومنها مفاتيح الموزعين؟", "qReset": "فك ربط كل الأجهزة من هذا المفتاح؟", "qGlobal": "وضع كل النسخ في الصيانة؟", "by": "الموزع", "newRes": "موزع جديد", "editRes": "تعديل موزع", "userHint": "أحرف إنجليزية وأرقام، 3 على الأقل", "newPass": "كلمة مرور جديدة (فارغة = بدون تغيير)", "passHint": "كلمة المرور (6 على الأقل)", "save": "حفظ", "add": "إنشاء", "edit": "تعديل", "resList": "حسابات الموزعين", "amount": "المبلغ", "plus": "إعطاء رصيد", "minus": "إنقاص", "zero": "تصفير الرصيد", "keysMade": "المفاتيح المصنوعة", "qDelRes": "حذف حساب هذا الموزع؟ المفاتيح المصنوعة تبقى شغالة.", "qZero": "تصفير رصيد هذا الموزع؟", "name_taken": "اسم المستخدم مستعمل", "bad_username": "اسم المستخدم غير صالح", "bad_pass": "كلمة المرور 6 أحرف على الأقل", "newPlan": "سعر جديد", "editPlan": "تعديل السعر", "planList": "الأسعار الحالية", "qDelPlan": "حذف هذا السعر؟"}};
+const LOGO_URL = "https://raw.githubusercontent.com/bazriadem57-png/redtmsystem/main/server/public/logo.png";
+const $ = id => document.getElementById(id);
+const store = {
+  get(k){try{return localStorage.getItem(k)||sessionStorage.getItem(k)}catch(e){return null}},
+  set(k,v,keep=true){try{(keep?localStorage:sessionStorage).setItem(k,v)}catch(e){}},
+  del(k){try{localStorage.removeItem(k);sessionStorage.removeItem(k)}catch(e){}}
+};
+const t = k => T[lang][k] || k;
+let lang = store.get("lang")||"ar", token = store.get(TOKEN);
+async function api(method,path,body){
+  const r = await fetch(path,{method,headers:{"Content-Type":"application/json",...(token&&{Authorization:"Bearer "+token})},body:body&&JSON.stringify(body)});
+  const d = await r.json().catch(()=>({}));
+  if(r.status===401 && !path.endsWith("login")) signOut();
+  if(!r.ok) throw new Error(d.error||r.status);
+  return d;
+}
+function toast(m){const e=$("toast");e.textContent=m;e.hidden=false;clearTimeout(e.t);e.t=setTimeout(()=>e.hidden=true,2500)}
+const fail = e => toast(T[lang][e.message]||t("fail"));
+function ask(msg){
+  return new Promise(res=>{const d=$("dlg");$("dlgText").textContent=msg;d.returnValue="no";d.onclose=()=>res(d.returnValue==="yes");d.showModal()});
+}
+async function copy(text){
+  if(!text) return;
+  try{await navigator.clipboard.writeText(text)}
+  catch(e){const a=document.createElement("textarea");a.value=text;document.body.append(a);a.select();document.execCommand("copy");a.remove()}
+  toast(t("copied"));
+}
+function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
+function btn(text,cls,fn){const b=el("button",cls,text);b.type="button";b.onclick=fn;return b}
+const money = c => (c/100).toLocaleString("en-US",{maximumFractionDigits:2});
+const duration = h => h%24===0 ? (h/24)+" "+t("dayU") : h+" "+t("hourU");
+const statusOf = k => k.disabled?"disabled":!k.activatedAt?"pending":Date.now()>k.activatedAt+k.hours*36e5?"expired":"active";
+function remaining(k){
+  if(!k.activatedAt) return duration(k.hours);
+  const ms=Math.max(0,k.activatedAt+k.hours*36e5-Date.now());
+  const h=Math.floor(ms/36e5), m=Math.floor(ms%36e5/6e4);
+  return (h>=48 ? Math.ceil(h/24)+" "+t("dayU") : h+" "+t("hourU")+" "+m+" "+t("minU"))+" "+t("left");
+}
+function translate(){
+  document.documentElement.lang=lang;
+  document.documentElement.dir=lang==="ar"?"rtl":"ltr";
+  document.querySelectorAll("[data-t]").forEach(e=>e.textContent=t(e.dataset.t));
+  $("lang").textContent=lang==="ar"?"English":"العربية";
+}
+function setLogo(src){
+  if(!src)return;const i=el("img");i.alt="logo";
+  i.onload=()=>$("logo").replaceChildren(i);i.src=src;
+}
+let limit=30, current="keys", editRes=null, editPlan=null;
+let data={keys:[],resellers:[],plans:[],maintenance:{global:false,versions:[]}};
+
+async function load(){data=await api("GET","/admin/state");render()}
+async function act(method,path,body){
+  try{const r=await api(method,path,body);await load();toast(t("done"));return r}
+  catch(e){fail(e)}
+}
+function menu(open){$("side").classList.toggle("open",open);$("shade").classList.toggle("open",open)}
+
+function render(){
+  translate();
+  $("search").placeholder=t("search");
+  $("login").hidden=!!token; $("app").hidden=!token; $("logout").hidden=!token; $("menu").hidden=!token;
+  if(!token) return;
+  document.querySelectorAll("#side button").forEach(b=>b.classList.toggle("on",b.dataset.page===current));
+  ["keys","resellers","plans","maint"].forEach(p=>$("p-"+p).hidden=p!==current);
+
+  $("stats").replaceChildren(...["total","active","pending","disabled","expired"].map(s=>{
+    const c=el("div","card stat");
+    c.append(el("span","muted",t(s)),el("b",s,s==="total"?data.keys.length:data.keys.filter(k=>statusOf(k)===s).length));
+    return c;
+  }));
+  const q=$("search").value.trim().toUpperCase();
+  const found=data.keys.filter(k=>k.key.toUpperCase().includes(q)||(k.reseller||"").toUpperCase().includes(q));
+  $("more").hidden=found.length<=limit;
+  fill("keys",found.slice(0,limit).map(keyCard));
+
+  $("resTitle").textContent=t(editRes?"editRes":"newRes");
+  $("resSave").textContent=t(editRes?"save":"add");
+  $("rPassLabel").textContent=t(editRes?"newPass":"passHint");
+  $("rPass").required=!editRes; $("resCancel").hidden=!editRes;
+  renderResellers();
+
+  $("planTitle").textContent=t(editPlan?"editPlan":"newPlan");
+  $("planSave").textContent=t(editPlan?"save":"add");
+  $("planCancel").hidden=!editPlan;
+  fill("plans",data.plans.map(planCard));
+
+  const g=data.maintenance.global, b=$("gBadge");
+  b.textContent=t(g?"isOn":"isOff"); b.className="badge "+(g?"expired":"active");
+  $("vers").replaceChildren(...data.maintenance.versions.map(v=>btn(v+"  ✕","warn",()=>setM(g,data.maintenance.versions.filter(x=>x!==v)))));
+}
+function fill(id,cards){
+  $(id).replaceChildren(...cards);
+  if(!cards.length) $(id).append(el("p","muted",t("empty")));
+}
+
+function keyCard(k){
+  const c=el("div","key"), s=statusOf(k), path="/admin/keys/"+k.id;
+  const top=el("div","row between"); top.append(el("code","",k.key),el("span","badge "+s,t(s)));
+  const info=el("small","",t("devices")+": "+k.devices+"/"+k.maxDevices+"  •  "+remaining(k)+(k.reseller?"  •  "+t("by")+": "+k.reseller:""));
+  const acts=el("div","row");
+  acts.append(
+    btn(t("copy"),"",()=>copy(k.key)),
+    btn(t(k.disabled?"start":"stop"),k.disabled?"ok":"warn",()=>act("POST",path,{action:"toggle"})),
+    btn(t("reset"),"",async()=>await ask(t("qReset"))&&act("POST",path,{action:"reset"})),
+    btn("+ 📱","",()=>act("POST",path,{action:"devices",value:1})),
+    btn("− 📱","",()=>act("POST",path,{action:"devices",value:-1})),
+    btn(t("del"),"bad",async()=>await ask(t("qDel"))&&act("POST",path,{action:"delete"}))
+  );
+  c.append(top,info,acts);
+  return c;
+}
+
+// المبالغ المكتوبة تبقى محفوظة عند إعادة رسم القائمة
+const amounts={};
+function renderResellers(){
+  fill("resellers",data.resellers.map(r=>{
+    const c=el("div","key"), path="/admin/resellers/"+r.id;
+    const top=el("div","row between"); top.append(el("code","",r.username),el("span","money",money(r.balance)));
+    const info=el("small","",t("keysMade")+": "+r.keys);
+    const amount=el("input"); amount.type="number"; amount.min="0.01"; amount.step="0.01"; amount.placeholder=t("amount");
+    amount.value=amounts[r.id]||""; amount.oninput=()=>amounts[r.id]=amount.value;
+    const change=async action=>{
+      const v=Number(amount.value);
+      if(!(v>0)) return amount.focus();
+      delete amounts[r.id];
+      await act("POST",path,{action,amount:v});
+    };
+    const bal=el("div","row");
+    bal.append(btn(t("plus"),"ok",()=>change("add")),btn(t("minus"),"warn",()=>change("sub")),
+      btn(t("zero"),"",async()=>await ask(t("qZero"))&&act("POST",path,{action:"zero"})));
+    const acts=el("div","row");
+    acts.append(
+      btn(t("edit"),"",()=>{editRes=r.id;$("rUser").value=r.username;$("rPass").value="";render();$("resForm").scrollIntoView({behavior:"smooth"})}),
+      btn(t("del"),"bad",async()=>{if(await ask(t("qDelRes"))){if(editRes===r.id)resetRes();await act("POST",path,{action:"delete"})}})
+    );
+    c.append(top,info,amount,bal,acts);
+    return c;
+  }));
+}
+
+function planCard(p){
+  const c=el("div","key"), path="/admin/plans/"+p.id;
+  const top=el("div","row between"); top.append(el("b","",duration(p.hours)),el("span","money",money(p.price)));
+  const acts=el("div","row");
+  acts.append(
+    btn(t("edit"),"",()=>{
+      editPlan=p.id;
+      const days=p.hours%24===0;
+      $("pUnit").value=days?"24":"1"; $("pDur").value=days?p.hours/24:p.hours;
+      $("pPrice").value=p.price/100; $("pDev").value=p.maxDevices;
+      render();$("planForm").scrollIntoView({behavior:"smooth"});
+    }),
+    btn(t("del"),"bad",async()=>{if(await ask(t("qDelPlan"))){if(editPlan===p.id)resetPlan();await act("POST",path,{action:"delete"})}})
+  );
+  c.append(top,el("small","",t("devices")+": "+p.maxDevices),acts);
+  return c;
+}
+
+function resetRes(){editRes=null;$("resForm").reset();render()}
+function resetPlan(){editPlan=null;$("planForm").reset();render()}
+const setM=(global,versions)=>act("POST","/admin/maintenance",{global,versions});
+function signOut(){token=null;store.del(TOKEN);menu(false);render()}
+
+$("login").onsubmit=async e=>{
+  e.preventDefault();
+  try{
+    const keep=$("remember").checked;
+    const r=await api("POST","/admin/login",{password:$("pass").value,remember:keep});
+    token=r.token; store.set(TOKEN,token,keep); $("pass").value=""; await load();
+  }catch(err){fail(err)}
+};
+$("gen").onsubmit=async e=>{
+  e.preventDefault();
+  const b=e.submitter; b.disabled=true;
+  const r=await act("POST","/admin/keys",{count:+$("count").value,hours:$("dur").value*$("unit").value,maxDevices:+$("devices").value});
+  if(r) $("newKeys").value=r.keys.map(k=>k.key).join("\n");
+  b.disabled=false;
+};
+$("resForm").onsubmit=async e=>{
+  e.preventDefault();
+  const b=$("resSave"); b.disabled=true;
+  const body={username:$("rUser").value,password:$("rPass").value,action:"edit"};
+  if(await act("POST","/admin/resellers"+(editRes?"/"+editRes:""),body)) resetRes();
+  b.disabled=false;
+};
+$("planForm").onsubmit=async e=>{
+  e.preventDefault();
+  const b=$("planSave"); b.disabled=true;
+  const body={hours:$("pDur").value*$("pUnit").value,price:+$("pPrice").value,maxDevices:+$("pDev").value};
+  if(await act("POST","/admin/plans"+(editPlan?"/"+editPlan:""),body)) resetPlan();
+  b.disabled=false;
+};
+$("resCancel").onclick=resetRes;
+$("planCancel").onclick=resetPlan;
+$("verForm").onsubmit=e=>{
+  e.preventDefault();
+  const v=$("ver").value.trim(); $("ver").value="";
+  if(v) setM(data.maintenance.global,[...new Set([...data.maintenance.versions,v])]);
+};
+$("copyNew").onclick=()=>copy($("newKeys").value);
+$("gOn").onclick=async()=>await ask(t("qGlobal"))&&setM(true,data.maintenance.versions);
+$("gOff").onclick=()=>setM(false,data.maintenance.versions);
+$("search").oninput=()=>{limit=30;render()};
+$("more").onclick=()=>{limit+=30;render()};
+$("wipe").onclick=async()=>await ask(t("qWipe"))&&act("DELETE","/admin/keys");
+$("lang").onclick=()=>{lang=lang==="en"?"ar":"en";store.set("lang",lang);render()};
+$("logout").onclick=signOut;
+$("menu").onclick=()=>menu(!$("side").classList.contains("open"));
+$("shade").onclick=()=>menu(false);
+document.querySelectorAll("#side button").forEach(b=>b.onclick=()=>{current=b.dataset.page;menu(false);render()});
+
+setLogo(LOGO_URL);
+render();
+if(token) load().catch(fail);
+</script>
+</body>
+</html>
+`;
+
