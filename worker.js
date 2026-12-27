@@ -4,6 +4,49 @@ const enc = new TextEncoder();
 const json = (data, status = 200) => Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
 const b64 = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
+/* ===== NEW: RSA signing for /api ===== */
+let cachedKey = null;
+
+async function getSigningKey(pem) {
+  if (cachedKey) return cachedKey;
+  const clean = pem
+    .replace(/-----BEGIN PRIVATE KEY-----/g, "")
+    .replace(/-----END PRIVATE KEY-----/g, "")
+    .replace(/\s+/g, "");
+  const binary = Uint8Array.from(atob(clean), c => c.charCodeAt(0));
+  cachedKey = await crypto.subtle.importKey(
+    "pkcs8",
+    binary.buffer,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  return cachedKey;
+}
+
+async function signedResponse(payload, env) {
+  if (!env.WORKER_PRIVATE_KEY) {
+    console.error("WORKER_PRIVATE_KEY secret missing");
+    return json({ error: "server_misconfigured", message: "Server misconfigured" }, 500);
+  }
+  try {
+    const payloadJson = JSON.stringify(payload);
+    const payloadBytes = enc.encode(payloadJson);
+    const payloadB64 = b64(payloadBytes);
+    const key = await getSigningKey(env.WORKER_PRIVATE_KEY);
+    const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, payloadBytes);
+    const sigB64 = b64(sig);
+    return json({
+      version: 1,
+      payload: payloadB64,
+      signature: sigB64
+    });
+  } catch (e) {
+    console.error("signing failed:", e.message);
+    return json({ error: "signing_failed", message: "Server signing error" }, 500);
+  }
+}
+
 async function hmac(text, secret) {
   const k = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return b64(await crypto.subtle.sign("HMAC", k, enc.encode(text)));
@@ -18,7 +61,6 @@ async function verify(request, secret) {
   const p = JSON.parse(atob(body.replace(/-/g, "+").replace(/_/g, "/")));
   return p.exp && p.exp < Date.now() ? null : p;
 }
-// كلمات سر الموزعين تخزن مشفرة (PBKDF2) ولا يمكن قراءتها من قاعدة البيانات
 async function hashPassword(password, salt = b64(crypto.getRandomValues(new Uint8Array(16)))) {
   const k = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
   const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: enc.encode(salt), iterations: 25000 }, k, 256);
@@ -34,10 +76,8 @@ const int = (v, min, max) => {
   if (!Number.isInteger(n) || n < min || n > max) throw new Error("bad_input");
   return n;
 };
-// المفاتيح القديمة بدون hours تبقى محسوبة بالأيام
 const hoursOf = (k) => k.hours || k.days * 24;
 
-// ينشئ الجداول والأعمدة الجديدة تلقائيا، بدون مسح أي بيانات قديمة
 let ready = null;
 function ensureSchema(db) {
   return (ready ||= (async () => {
@@ -55,7 +95,6 @@ function ensureSchema(db) {
     }
   })().catch((e) => { ready = null; throw e; }));
 }
-// يحسب المحاولة قبل فحص كلمة السر حتى لا يتجاوز الحد بطلبات متزامنة
 async function tooMany(db, id) {
   const now = Date.now();
   const row = await db.prepare(
@@ -83,7 +122,6 @@ async function adminLogin(request, env) {
     return json({ error: "wrong_password" }, 401);
   await clearFails(db, ip);
   const exp = Date.now() + (remember ? 90 * DAY : DAY / 2);
-  // تغيير كلمة السر يلغي كل الجلسات القديمة
   return json({ token: await sign({ r: "admin", exp }, env.SECRET + env.ADMIN_PASSWORD) });
 }
 
@@ -128,7 +166,6 @@ async function admin(request, env, path, push) {
     const b = await request.json();
     const count = int(b.count, 1, 200), hours = int(b.hours, 1, 87600), max = int(b.maxDevices, 1, 100);
     const keys = Array.from({ length: count }, newKey);
-    // استعلام واحد مهما كان العدد
     await db.prepare("INSERT INTO keys (key, days, hours, max_devices) SELECT value, ?, ?, ? FROM json_each(?)")
       .bind(Math.ceil(hours / 24), hours, max, JSON.stringify(keys)).run();
     return json({ keys: keys.map((key) => ({ key })) });
@@ -154,7 +191,6 @@ async function admin(request, env, path, push) {
       const step = int(value, -1, 1);
       await db.batch([
         db.prepare("UPDATE keys SET max_devices = MAX(1, MIN(100, max_devices + ?)) WHERE id=?").bind(step, id),
-        // عند إنقاص العدد نفصل أحدث الأجهزة
         db.prepare(
           `DELETE FROM devices WHERE key_id=?1 AND rowid NOT IN (
              SELECT rowid FROM devices WHERE key_id=?1 ORDER BY created_at, rowid
@@ -166,7 +202,6 @@ async function admin(request, env, path, push) {
     return ok();
   }
 
-  /* --- الموزعين --- */
   m = path.match(/^\/admin\/resellers(?:\/(\d+))?$/);
   if (m && method === "POST") {
     const b = await request.json();
@@ -187,7 +222,6 @@ async function admin(request, env, path, push) {
       } else if (b.action === "zero") {
         await db.prepare("UPDATE resellers SET balance = 0 WHERE id = ?").bind(id).run();
       } else if (b.action === "delete") {
-        // مفاتيحه تبقى شغالة عند الزبائن
         await db.batch([
           db.prepare("UPDATE keys SET reseller_id = NULL WHERE reseller_id = ?").bind(id),
           db.prepare("DELETE FROM resellers WHERE id = ?").bind(id),
@@ -200,7 +234,6 @@ async function admin(request, env, path, push) {
     return ok();
   }
 
-  /* --- الأسعار --- */
   m = path.match(/^\/admin\/plans(?:\/(\d+))?$/);
   if (m && method === "POST") {
     const b = await request.json();
@@ -227,7 +260,7 @@ async function admin(request, env, path, push) {
   return json({ error: "not_found" }, 404);
 }
 
-/* ---------- app (نفس شكل الرد القديم حتى لا تتغير منطق التطبيق) ---------- */
+/* ---------- app (SIGNED RESPONSES) ---------- */
 async function appApi(request, env) {
   const db = env.DB;
   const f = await request.formData();
@@ -242,7 +275,8 @@ async function appApi(request, env) {
     revision: 1,
     next_check: 1800,
   };
-  const out = (o) => json({ ...base, ...o });
+  // ===== CHANGED: every /api response is signed =====
+  const out = (o) => signedResponse({ ...base, ...o }, env);
 
   if (!key || !deviceId) return out({ status: "error", message: "Invalid key" });
 
@@ -260,7 +294,6 @@ async function appApi(request, env) {
   let used = k.used;
   if (!k.known) {
     if (!login) return out({ status: "kicked", message: "Device reset" });
-    // الشرط داخل الإدخال يمنع تجاوز العدد إذا دخل جهازان في نفس اللحظة
     const r = await db.prepare(
       `INSERT OR IGNORE INTO devices (key_id, device_id, created_at)
        SELECT ?1, ?2, ?3 WHERE (SELECT COUNT(*) FROM devices WHERE key_id = ?1) < (SELECT max_devices FROM keys WHERE id = ?1)`
@@ -280,7 +313,6 @@ async function appApi(request, env) {
   const expiry = start + hoursOf(k) * HOUR;
   const remaining = Math.max(0, Math.floor((expiry - now) / 1000));
   return out({
-    // المفاتيح القصيرة يفحصها التطبيق عند وقت انتهائها
     next_check: Math.max(60, Math.min(1800, remaining)),
     status: "success",
     message: "OK",
@@ -317,7 +349,6 @@ export default {
   },
 };
 
-// إرسال إشعار صامت عبر FCM HTTP v1. المفتاح السري يبقى في السيرفر فقط.
 let cache = { token: null, exp: 0 };
 
 async function accessToken(sa) {
@@ -565,7 +596,6 @@ function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className
 function btn(text,cls,fn){const b=el("button",cls,text);b.type="button";b.onclick=fn;return b}
 const dollar = s => "\u2066$" + s + "\u2069";
 const money = c => dollar((c/100).toLocaleString("en-US",{minimumFractionDigits:c%100?2:0,maximumFractionDigits:2}));
-// سعر المدة يظهر كما كتبه الأدمن
 const priceOf = p => p.label ? dollar(p.label) : money(p.price);
 const duration = h => h%24===0 ? (h/24)+" "+t("dayU") : h+" "+t("hourU");
 const statusOf = k => k.disabled?"disabled":!k.activatedAt?"pending":Date.now()>k.activatedAt+k.hours*36e5?"expired":"active";
@@ -650,7 +680,6 @@ function keyCard(k){
   return c;
 }
 
-// المبالغ المكتوبة تبقى محفوظة عند إعادة رسم القائمة
 const amounts={};
 function renderResellers(){
   fill("resellers",data.resellers.map(r=>{
