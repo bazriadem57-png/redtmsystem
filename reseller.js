@@ -49,8 +49,8 @@ function ensureSchema(db) {
       "CREATE TABLE IF NOT EXISTS resellers (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, pass TEXT NOT NULL, balance INTEGER NOT NULL DEFAULT 0)",
       "CREATE TABLE IF NOT EXISTS plans (id INTEGER PRIMARY KEY AUTOINCREMENT, hours INTEGER NOT NULL, price INTEGER NOT NULL, max_devices INTEGER NOT NULL DEFAULT 1)",
     ]) await db.prepare(sql).run();
-    for (const col of ["hours INTEGER", "reseller_id INTEGER", "price INTEGER"]) {
-      try { await db.prepare("ALTER TABLE keys ADD COLUMN " + col).run(); }
+    for (const col of ["keys ADD COLUMN hours INTEGER", "keys ADD COLUMN reseller_id INTEGER", "keys ADD COLUMN price INTEGER", "plans ADD COLUMN label TEXT"]) {
+      try { await db.prepare("ALTER TABLE " + col).run(); }
       catch (e) { if (!/duplicate column/i.test(e.message)) throw e; }
     }
   })().catch((e) => { ready = null; throw e; }));
@@ -90,7 +90,7 @@ async function reseller(request, env, path) {
   if (!me || me.pass.slice(-12) !== s.v) return json({ error: "unauthorized" }, 401);
 
   if (path === "/state" && request.method === "GET") {
-    const plans = await db.prepare("SELECT id, hours, price, max_devices AS maxDevices FROM plans ORDER BY hours, max_devices").all();
+    const plans = await db.prepare("SELECT id, hours, price, label, max_devices AS maxDevices FROM plans ORDER BY hours, max_devices").all();
     const keys = await db.prepare("SELECT * FROM keys WHERE reseller_id = ? ORDER BY id DESC LIMIT 1000").bind(me.id).all();
     return json({
       username: me.username,
@@ -260,7 +260,7 @@ dialog::backdrop{background:#000a}
 <dialog id="dlg"><p id="dlgText"></p><form method="dialog" class="row" style="margin-top:18px"><button value="yes" class="bad" data-t="yes"></button><button value="no" data-t="no"></button></form></dialog>
 <script>
 const TOKEN="rtoken";
-const T={"en": {"logo": "Logo", "logout": "Log out", "signin": "Sign in", "password": "Password", "username": "Username", "enter": "Enter", "copy": "Copy", "copied": "Copied", "done": "Done", "fail": "Request failed", "yes": "Confirm", "no": "Cancel", "total": "Total", "active": "Active", "pending": "Pending", "disabled": "Stopped", "expired": "Expired", "dayU": "days", "hourU": "hours", "minU": "min", "left": "left", "devices": "Devices", "count": "Count", "copyAll": "Copy all new keys", "search": "Search a key...", "more": "Show more", "empty": "Nothing here yet", "too_many": "Too many attempts, wait 15 minutes", "wrong_password": "Wrong login details", "price": "Price", "balance": "Balance", "subtitle": "Resellers panel", "remember": "Save my login", "account": "Account", "myKeys": "My keys", "create": "Create keys", "plan": "Duration and price", "cost": "Total cost", "qBuy": "Create the keys and deduct", "no_balance": "Not enough balance", "price_changed": "Prices changed, please check again", "noPlans": "No prices set yet"}, "ar": {"logo": "الشعار", "logout": "خروج", "signin": "تسجيل الدخول", "password": "كلمة المرور", "username": "اسم المستخدم", "enter": "دخول", "copy": "نسخ", "copied": "تم النسخ", "done": "تم", "fail": "فشل الطلب", "yes": "تأكيد", "no": "إلغاء", "total": "الإجمالي", "active": "نشطة", "pending": "بانتظار التفعيل", "disabled": "موقوفة", "expired": "منتهية", "dayU": "يوم", "hourU": "ساعة", "minU": "دقيقة", "left": "متبقي", "devices": "الأجهزة", "count": "العدد", "copyAll": "نسخ كل المفاتيح الجديدة", "search": "ابحث عن مفتاح...", "more": "عرض المزيد", "empty": "لا يوجد شيء بعد", "too_many": "محاولات كثيرة، انتظر 15 دقيقة", "wrong_password": "بيانات الدخول غلط", "price": "السعر", "balance": "الرصيد", "subtitle": "لوحة الموزعين", "remember": "حفظ تسجيل الدخول", "account": "الحساب", "myKeys": "مفاتيحي", "create": "إنشاء مفاتيح", "plan": "المدة والسعر", "cost": "التكلفة", "qBuy": "إنشاء المفاتيح وخصم", "no_balance": "الرصيد غير كافي", "price_changed": "تغيرت الأسعار، راجعها من جديد", "noPlans": "لم يتم تحديد أسعار بعد"}};
+const T={"en": {"logo": "Logo", "logout": "Log out", "signin": "Sign in", "password": "Password", "username": "Username", "enter": "Enter", "copy": "Copy", "copied": "Copied", "done": "Done", "fail": "Request failed", "yes": "Confirm", "no": "Cancel", "total": "Total", "active": "Active", "pending": "Pending", "disabled": "Stopped", "expired": "Expired", "dayU": "days", "hourU": "hours", "minU": "min", "left": "left", "devices": "Devices", "count": "Count", "copyAll": "Copy all new keys", "search": "Search a key...", "more": "Show more", "empty": "Nothing here yet", "too_many": "Too many attempts, wait 15 minutes", "wrong_password": "Wrong login details", "price": "Price ($)", "balance": "Balance", "subtitle": "Resellers panel", "remember": "Save my login", "account": "Account", "myKeys": "My keys", "create": "Create keys", "plan": "Duration and price", "cost": "Total cost", "qBuy": "Create the keys and deduct", "no_balance": "Not enough balance", "price_changed": "Prices changed, please check again", "noPlans": "No prices set yet"}, "ar": {"logo": "الشعار", "logout": "خروج", "signin": "تسجيل الدخول", "password": "كلمة المرور", "username": "اسم المستخدم", "enter": "دخول", "copy": "نسخ", "copied": "تم النسخ", "done": "تم", "fail": "فشل الطلب", "yes": "تأكيد", "no": "إلغاء", "total": "الإجمالي", "active": "نشطة", "pending": "بانتظار التفعيل", "disabled": "موقوفة", "expired": "منتهية", "dayU": "يوم", "hourU": "ساعة", "minU": "دقيقة", "left": "متبقي", "devices": "الأجهزة", "count": "العدد", "copyAll": "نسخ كل المفاتيح الجديدة", "search": "ابحث عن مفتاح...", "more": "عرض المزيد", "empty": "لا يوجد شيء بعد", "too_many": "محاولات كثيرة، انتظر 15 دقيقة", "wrong_password": "بيانات الدخول غلط", "price": "السعر ($)", "balance": "الرصيد", "subtitle": "لوحة الموزعين", "remember": "حفظ تسجيل الدخول", "account": "الحساب", "myKeys": "مفاتيحي", "create": "إنشاء مفاتيح", "plan": "المدة والسعر", "cost": "التكلفة", "qBuy": "إنشاء المفاتيح وخصم", "no_balance": "الرصيد غير كافي", "price_changed": "تغيرت الأسعار، راجعها من جديد", "noPlans": "لم يتم تحديد أسعار بعد"}};
 const LOGO_URL = "https://raw.githubusercontent.com/bazriadem57-png/redtmsystem/main/server/public/logo.png";
 const $ = id => document.getElementById(id);
 const store = {
@@ -290,7 +290,10 @@ async function copy(text){
 }
 function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
 function btn(text,cls,fn){const b=el("button",cls,text);b.type="button";b.onclick=fn;return b}
-const money = c => (c/100).toLocaleString("en-US",{maximumFractionDigits:2});
+const dollar = s => "\u2066$" + s + "\u2069";
+const money = c => dollar((c/100).toLocaleString("en-US",{minimumFractionDigits:c%100?2:0,maximumFractionDigits:2}));
+// سعر المدة يظهر كما كتبه الأدمن
+const priceOf = p => p.label ? dollar(p.label) : money(p.price);
 const duration = h => h%24===0 ? (h/24)+" "+t("dayU") : h+" "+t("hourU");
 const statusOf = k => k.disabled?"disabled":!k.activatedAt?"pending":Date.now()>k.activatedAt+k.hours*36e5?"expired":"active";
 function remaining(k){
@@ -321,7 +324,7 @@ function render(){
   $("who").textContent=data.username; $("bal").textContent=money(data.balance); $("num").textContent=data.keys.length;
   const old=$("plan").value;
   $("plan").replaceChildren(...data.plans.map(p=>{
-    const o=el("option","",duration(p.hours)+" — "+money(p.price)+(p.maxDevices>1?" — "+t("devices")+": "+p.maxDevices:""));
+    const o=el("option","",duration(p.hours)+" — "+priceOf(p)+(p.maxDevices>1?" — "+t("devices")+": "+p.maxDevices:""));
     o.value=p.id; return o;
   }));
   if(data.plans.some(p=>String(p.id)===old)) $("plan").value=old;
