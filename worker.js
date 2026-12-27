@@ -49,8 +49,8 @@ function ensureSchema(db) {
       "CREATE TABLE IF NOT EXISTS resellers (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, pass TEXT NOT NULL, balance INTEGER NOT NULL DEFAULT 0)",
       "CREATE TABLE IF NOT EXISTS plans (id INTEGER PRIMARY KEY AUTOINCREMENT, hours INTEGER NOT NULL, price INTEGER NOT NULL, max_devices INTEGER NOT NULL DEFAULT 1)",
     ]) await db.prepare(sql).run();
-    for (const col of ["hours INTEGER", "reseller_id INTEGER", "price INTEGER"]) {
-      try { await db.prepare("ALTER TABLE keys ADD COLUMN " + col).run(); }
+    for (const col of ["keys ADD COLUMN hours INTEGER", "keys ADD COLUMN reseller_id INTEGER", "keys ADD COLUMN price INTEGER", "plans ADD COLUMN label TEXT"]) {
+      try { await db.prepare("ALTER TABLE " + col).run(); }
       catch (e) { if (!/duplicate column/i.test(e.message)) throw e; }
     }
   })().catch((e) => { ready = null; throw e; }));
@@ -115,7 +115,7 @@ async function admin(request, env, path, push) {
       `SELECT id, username, balance, (SELECT COUNT(*) FROM keys WHERE reseller_id = resellers.id) AS keys
        FROM resellers ORDER BY id DESC`
     ).all();
-    const plans = await db.prepare("SELECT id, hours, price, max_devices AS maxDevices FROM plans ORDER BY hours, max_devices").all();
+    const plans = await db.prepare("SELECT id, hours, price, label, max_devices AS maxDevices FROM plans ORDER BY hours, max_devices").all();
     return json({
       keys: keys.results.map((k) => ({ id: k.id, key: k.key, hours: hoursOf(k), maxDevices: k.max_devices, devices: k.devices, disabled: !!k.disabled, activatedAt: k.activated_at, reseller: k.reseller })),
       resellers: resellers.results,
@@ -208,9 +208,11 @@ async function admin(request, env, path, push) {
     if (b.action === "delete") {
       await db.prepare("DELETE FROM plans WHERE id = ?").bind(id).run();
     } else {
-      const v = [int(b.hours, 1, 87600), cents(b.price), int(b.maxDevices, 1, 100)];
-      if (id) await db.prepare("UPDATE plans SET hours=?, price=?, max_devices=? WHERE id=?").bind(...v, id).run();
-      else await db.prepare("INSERT INTO plans (hours, price, max_devices) VALUES (?,?,?)").bind(...v).run();
+      const typed = String(b.price).trim();
+      const label = /^\d{0,9}(\.\d{1,2})?$/.test(typed) && typed ? typed : null;
+      const v = [int(b.hours, 1, 87600), cents(b.price), int(b.maxDevices, 1, 100), label];
+      if (id) await db.prepare("UPDATE plans SET hours=?, price=?, max_devices=?, label=? WHERE id=?").bind(...v, id).run();
+      else await db.prepare("INSERT INTO plans (hours, price, max_devices, label) VALUES (?,?,?,?)").bind(...v).run();
     }
     return ok();
   }
@@ -531,7 +533,7 @@ dialog::backdrop{background:#000a}
 <dialog id="dlg"><p id="dlgText"></p><form method="dialog" class="row" style="margin-top:18px"><button value="yes" class="bad" data-t="yes"></button><button value="no" data-t="no"></button></form></dialog>
 <script>
 const TOKEN="token";
-const T={"en": {"logo": "Logo", "logout": "Log out", "signin": "Sign in", "password": "Password", "username": "Username", "enter": "Enter", "copy": "Copy", "copied": "Copied", "done": "Done", "fail": "Request failed", "yes": "Confirm", "no": "Cancel", "total": "Total", "active": "Active", "pending": "Pending", "disabled": "Stopped", "expired": "Expired", "dayU": "days", "hourU": "hours", "minU": "min", "left": "left", "devices": "Devices", "count": "Count", "copyAll": "Copy all new keys", "search": "Search a key...", "more": "Show more", "empty": "Nothing here yet", "too_many": "Too many attempts, wait 15 minutes", "wrong_password": "Wrong login details", "price": "Price", "balance": "Balance", "subtitle": "License control panel", "remember": "Remember me (stay signed in)", "navKeys": "Keys", "navResellers": "Resellers", "navPlans": "Prices", "navMaint": "Maintenance", "generate": "Generate keys", "durationL": "Duration", "unit": "Unit", "create": "Create keys", "allKeys": "All keys", "danger": "Danger zone", "wipe": "Delete all keys", "globalM": "Global maintenance", "on": "Enable", "off": "Disable", "isOn": "ON", "isOff": "OFF", "versionM": "Version block", "versionLabel": "App version code", "addVer": "Put version in maintenance", "stop": "Stop", "start": "Activate", "reset": "Reset", "del": "Delete", "qDel": "Delete this key permanently?", "qWipe": "Delete ALL keys, including resellers' keys?", "qReset": "Unlink all devices from this key?", "qGlobal": "Put ALL versions in maintenance?", "by": "Reseller", "newRes": "New reseller", "editRes": "Edit reseller", "userHint": "English letters and numbers, 3 or more", "newPass": "New password (empty = no change)", "passHint": "Password (6 or more)", "save": "Save", "add": "Create", "edit": "Edit", "resList": "Reseller accounts", "amount": "Amount", "plus": "Add balance", "minus": "Deduct", "zero": "Zero balance", "keysMade": "Keys made", "qDelRes": "Delete this reseller account? Keys already made keep working.", "qZero": "Set this reseller's balance to zero?", "name_taken": "Username already used", "bad_username": "Invalid username", "bad_pass": "Password needs 6 characters or more", "newPlan": "New price", "editPlan": "Edit price", "planList": "Current prices", "qDelPlan": "Delete this price?"}, "ar": {"logo": "الشعار", "logout": "خروج", "signin": "تسجيل الدخول", "password": "كلمة المرور", "username": "اسم المستخدم", "enter": "دخول", "copy": "نسخ", "copied": "تم النسخ", "done": "تم", "fail": "فشل الطلب", "yes": "تأكيد", "no": "إلغاء", "total": "الإجمالي", "active": "نشطة", "pending": "بانتظار التفعيل", "disabled": "موقوفة", "expired": "منتهية", "dayU": "يوم", "hourU": "ساعة", "minU": "دقيقة", "left": "متبقي", "devices": "الأجهزة", "count": "العدد", "copyAll": "نسخ كل المفاتيح الجديدة", "search": "ابحث عن مفتاح...", "more": "عرض المزيد", "empty": "لا يوجد شيء بعد", "too_many": "محاولات كثيرة، انتظر 15 دقيقة", "wrong_password": "بيانات الدخول غلط", "price": "السعر", "balance": "الرصيد", "subtitle": "لوحة التحكم بالتراخيص", "remember": "تذكرني (أبقى متصلا)", "navKeys": "المفاتيح", "navResellers": "الموزعين", "navPlans": "الأسعار", "navMaint": "الصيانة", "generate": "توليد المفاتيح", "durationL": "المدة", "unit": "الوحدة", "create": "إنشاء مفاتيح", "allKeys": "كل المفاتيح", "danger": "منطقة الخطر", "wipe": "حذف جميع المفاتيح", "globalM": "الصيانة العامة", "on": "تفعيل", "off": "إيقاف", "isOn": "مفعلة", "isOff": "متوقفة", "versionM": "حظر النسخ", "versionLabel": "رقم النسخة (version code)", "addVer": "وضع النسخة في الصيانة", "stop": "إيقاف", "start": "تفعيل", "reset": "تصفير", "del": "حذف", "qDel": "حذف هذا المفتاح نهائيا؟", "qWipe": "حذف كل المفاتيح نهائيا، ومنها مفاتيح الموزعين؟", "qReset": "فك ربط كل الأجهزة من هذا المفتاح؟", "qGlobal": "وضع كل النسخ في الصيانة؟", "by": "الموزع", "newRes": "موزع جديد", "editRes": "تعديل موزع", "userHint": "أحرف إنجليزية وأرقام، 3 على الأقل", "newPass": "كلمة مرور جديدة (فارغة = بدون تغيير)", "passHint": "كلمة المرور (6 على الأقل)", "save": "حفظ", "add": "إنشاء", "edit": "تعديل", "resList": "حسابات الموزعين", "amount": "المبلغ", "plus": "إعطاء رصيد", "minus": "إنقاص", "zero": "تصفير الرصيد", "keysMade": "المفاتيح المصنوعة", "qDelRes": "حذف حساب هذا الموزع؟ المفاتيح المصنوعة تبقى شغالة.", "qZero": "تصفير رصيد هذا الموزع؟", "name_taken": "اسم المستخدم مستعمل", "bad_username": "اسم المستخدم غير صالح", "bad_pass": "كلمة المرور 6 أحرف على الأقل", "newPlan": "سعر جديد", "editPlan": "تعديل السعر", "planList": "الأسعار الحالية", "qDelPlan": "حذف هذا السعر؟"}};
+const T={"en": {"logo": "Logo", "logout": "Log out", "signin": "Sign in", "password": "Password", "username": "Username", "enter": "Enter", "copy": "Copy", "copied": "Copied", "done": "Done", "fail": "Request failed", "yes": "Confirm", "no": "Cancel", "total": "Total", "active": "Active", "pending": "Pending", "disabled": "Stopped", "expired": "Expired", "dayU": "days", "hourU": "hours", "minU": "min", "left": "left", "devices": "Devices", "count": "Count", "copyAll": "Copy all new keys", "search": "Search a key...", "more": "Show more", "empty": "Nothing here yet", "too_many": "Too many attempts, wait 15 minutes", "wrong_password": "Wrong login details", "price": "Price ($)", "balance": "Balance", "subtitle": "License control panel", "remember": "Remember me (stay signed in)", "navKeys": "Keys", "navResellers": "Resellers", "navPlans": "Prices", "navMaint": "Maintenance", "generate": "Generate keys", "durationL": "Duration", "unit": "Unit", "create": "Create keys", "allKeys": "All keys", "danger": "Danger zone", "wipe": "Delete all keys", "globalM": "Global maintenance", "on": "Enable", "off": "Disable", "isOn": "ON", "isOff": "OFF", "versionM": "Version block", "versionLabel": "App version code", "addVer": "Put version in maintenance", "stop": "Stop", "start": "Activate", "reset": "Reset", "del": "Delete", "qDel": "Delete this key permanently?", "qWipe": "Delete ALL keys, including resellers' keys?", "qReset": "Unlink all devices from this key?", "qGlobal": "Put ALL versions in maintenance?", "by": "Reseller", "newRes": "New reseller", "editRes": "Edit reseller", "userHint": "English letters and numbers, 3 or more", "newPass": "New password (empty = no change)", "passHint": "Password (6 or more)", "save": "Save", "add": "Create", "edit": "Edit", "resList": "Reseller accounts", "amount": "Amount ($)", "plus": "Add balance", "minus": "Deduct", "zero": "Zero balance", "keysMade": "Keys made", "qDelRes": "Delete this reseller account? Keys already made keep working.", "qZero": "Set this reseller's balance to zero?", "name_taken": "Username already used", "bad_username": "Invalid username", "bad_pass": "Password needs 6 characters or more", "newPlan": "New price", "editPlan": "Edit price", "planList": "Current prices", "qDelPlan": "Delete this price?"}, "ar": {"logo": "الشعار", "logout": "خروج", "signin": "تسجيل الدخول", "password": "كلمة المرور", "username": "اسم المستخدم", "enter": "دخول", "copy": "نسخ", "copied": "تم النسخ", "done": "تم", "fail": "فشل الطلب", "yes": "تأكيد", "no": "إلغاء", "total": "الإجمالي", "active": "نشطة", "pending": "بانتظار التفعيل", "disabled": "موقوفة", "expired": "منتهية", "dayU": "يوم", "hourU": "ساعة", "minU": "دقيقة", "left": "متبقي", "devices": "الأجهزة", "count": "العدد", "copyAll": "نسخ كل المفاتيح الجديدة", "search": "ابحث عن مفتاح...", "more": "عرض المزيد", "empty": "لا يوجد شيء بعد", "too_many": "محاولات كثيرة، انتظر 15 دقيقة", "wrong_password": "بيانات الدخول غلط", "price": "السعر ($)", "balance": "الرصيد", "subtitle": "لوحة التحكم بالتراخيص", "remember": "تذكرني (أبقى متصلا)", "navKeys": "المفاتيح", "navResellers": "الموزعين", "navPlans": "الأسعار", "navMaint": "الصيانة", "generate": "توليد المفاتيح", "durationL": "المدة", "unit": "الوحدة", "create": "إنشاء مفاتيح", "allKeys": "كل المفاتيح", "danger": "منطقة الخطر", "wipe": "حذف جميع المفاتيح", "globalM": "الصيانة العامة", "on": "تفعيل", "off": "إيقاف", "isOn": "مفعلة", "isOff": "متوقفة", "versionM": "حظر النسخ", "versionLabel": "رقم النسخة (version code)", "addVer": "وضع النسخة في الصيانة", "stop": "إيقاف", "start": "تفعيل", "reset": "تصفير", "del": "حذف", "qDel": "حذف هذا المفتاح نهائيا؟", "qWipe": "حذف كل المفاتيح نهائيا، ومنها مفاتيح الموزعين؟", "qReset": "فك ربط كل الأجهزة من هذا المفتاح؟", "qGlobal": "وضع كل النسخ في الصيانة؟", "by": "الموزع", "newRes": "موزع جديد", "editRes": "تعديل موزع", "userHint": "أحرف إنجليزية وأرقام، 3 على الأقل", "newPass": "كلمة مرور جديدة (فارغة = بدون تغيير)", "passHint": "كلمة المرور (6 على الأقل)", "save": "حفظ", "add": "إنشاء", "edit": "تعديل", "resList": "حسابات الموزعين", "amount": "المبلغ ($)", "plus": "إعطاء رصيد", "minus": "إنقاص", "zero": "تصفير الرصيد", "keysMade": "المفاتيح المصنوعة", "qDelRes": "حذف حساب هذا الموزع؟ المفاتيح المصنوعة تبقى شغالة.", "qZero": "تصفير رصيد هذا الموزع؟", "name_taken": "اسم المستخدم مستعمل", "bad_username": "اسم المستخدم غير صالح", "bad_pass": "كلمة المرور 6 أحرف على الأقل", "newPlan": "سعر جديد", "editPlan": "تعديل السعر", "planList": "الأسعار الحالية", "qDelPlan": "حذف هذا السعر؟"}};
 const LOGO_URL = "https://raw.githubusercontent.com/bazriadem57-png/redtmsystem/main/server/public/logo.png";
 const $ = id => document.getElementById(id);
 const store = {
@@ -561,7 +563,10 @@ async function copy(text){
 }
 function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
 function btn(text,cls,fn){const b=el("button",cls,text);b.type="button";b.onclick=fn;return b}
-const money = c => (c/100).toLocaleString("en-US",{maximumFractionDigits:2});
+const dollar = s => "\u2066$" + s + "\u2069";
+const money = c => dollar((c/100).toLocaleString("en-US",{minimumFractionDigits:c%100?2:0,maximumFractionDigits:2}));
+// سعر المدة يظهر كما كتبه الأدمن
+const priceOf = p => p.label ? dollar(p.label) : money(p.price);
 const duration = h => h%24===0 ? (h/24)+" "+t("dayU") : h+" "+t("hourU");
 const statusOf = k => k.disabled?"disabled":!k.activatedAt?"pending":Date.now()>k.activatedAt+k.hours*36e5?"expired":"active";
 function remaining(k){
@@ -675,14 +680,14 @@ function renderResellers(){
 
 function planCard(p){
   const c=el("div","key"), path="/admin/plans/"+p.id;
-  const top=el("div","row between"); top.append(el("b","",duration(p.hours)),el("span","money",money(p.price)));
+  const top=el("div","row between"); top.append(el("b","",duration(p.hours)),el("span","money",priceOf(p)));
   const acts=el("div","row");
   acts.append(
     btn(t("edit"),"",()=>{
       editPlan=p.id;
       const days=p.hours%24===0;
       $("pUnit").value=days?"24":"1"; $("pDur").value=days?p.hours/24:p.hours;
-      $("pPrice").value=p.price/100; $("pDev").value=p.maxDevices;
+      $("pPrice").value=p.label||(p.price/100).toFixed(p.price%100?2:0); $("pDev").value=p.maxDevices;
       render();$("planForm").scrollIntoView({behavior:"smooth"});
     }),
     btn(t("del"),"bad",async()=>{if(await ask(t("qDelPlan"))){if(editPlan===p.id)resetPlan();await act("POST",path,{action:"delete"})}})
@@ -721,7 +726,7 @@ $("resForm").onsubmit=async e=>{
 $("planForm").onsubmit=async e=>{
   e.preventDefault();
   const b=$("planSave"); b.disabled=true;
-  const body={hours:$("pDur").value*$("pUnit").value,price:+$("pPrice").value,maxDevices:+$("pDev").value};
+  const body={hours:$("pDur").value*$("pUnit").value,price:$("pPrice").value,maxDevices:+$("pDev").value};
   if(await act("POST","/admin/plans"+(editPlan?"/"+editPlan:""),body)) resetPlan();
   b.disabled=false;
 };
@@ -751,4 +756,3 @@ if(token) load().catch(fail);
 </body>
 </html>
 `;
-
