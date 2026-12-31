@@ -9,7 +9,7 @@ const OFFICIAL_MANIFEST = {
   versionCode: 5,
   versionName: "1.2",
   certSha256: "8b122f9b5528f15173cd7a2a0410d699d21aca7993a8cd7b37359a44ae705e3b",
-  apkSha256: "a56a8c53bd0c0b250948afefd21fcaad13b4c390faeb0b875e56321db195b2e2",
+  apkSha256: "3aa4dcaf33c71cb4434a2856b8fb7ebca74cfe9d86cb46727a578f0a4a7364e9",
   apiBase: "https://nx-sfy.weqofodiwaye06.workers.dev/api",
   downloadBase: "https://raw.githubusercontent.com/bazriadem57-png/redtmsystem/main/",
 };
