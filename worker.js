@@ -11,7 +11,7 @@ const OFFICIAL_MANIFEST = {
   certSha256: "8b122f9b5528f15173cd7a2a0410d699d21aca7993a8cd7b37359a44ae705e3b",
   apkSha256: "",
   apiBase: "https://nx-sfy.weqofodiwaye06.workers.dev/api",
-  downloadBase: "https://raw.githubusercontent.com/bazriadem57-png/keys-sestel/main/",
+  downloadBase: "https://raw.githubusercontent.com/bazriadem57-png/keys-sestem/main/",
 };
 
 const REQUIRED_CHECKS = ["pkg", "cert", "apk", "dev", "ep", "inst"];
