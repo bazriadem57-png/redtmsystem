@@ -9,7 +9,7 @@ const OFFICIAL_MANIFEST = {
   versionCode: 5,
   versionName: "1.2",
   certSha256: "8b122f9b5528f15173cd7a2a0410d699d21aca7993a8cd7b37359a44ae705e3b",
-  apkSha256: "",
+  apkSha256: "e23f6854fe3813d7c06066c827c0d92026b6f6859a574c2fabb4eb1d6b2dcd06",
   apiBase: "https://nx-sfy.weqofodiwaye06.workers.dev/api",
   downloadBase: "https://raw.githubusercontent.com/bazriadem57-png/keys-sestem/main/",
 };
