@@ -9,9 +9,9 @@ const OFFICIAL_MANIFEST = {
   versionCode: 5,
   versionName: "1.2",
   certSha256: "8b122f9b5528f15173cd7a2a0410d699d21aca7993a8cd7b37359a44ae705e3b",
-  apkSha256: "3d7083f5a350a028744e7bed79e7a52e9daad5d510eb3459cfef324f584dcfd8",
+  apkSha256: "a56a8c53bd0c0b250948afefd21fcaad13b4c390faeb0b875e56321db195b2e2",
   apiBase: "https://nx-sfy.weqofodiwaye06.workers.dev/api",
-  downloadBase: "https://raw.githubusercontent.com/bazriadem57-png/keys-sestem/main/",
+  downloadBase: "https://raw.githubusercontent.com/bazriadem57-png/redtmsystem/main/",
 };
 
 const REQUIRED_CHECKS = ["pkg", "cert", "apk", "dev", "ep", "inst"];
