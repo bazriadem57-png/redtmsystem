@@ -9,7 +9,7 @@ const OFFICIAL_MANIFEST = {
   versionCode: 5,
   versionName: "1.2",
   certSha256: "8b122f9b5528f15173cd7a2a0410d699d21aca7993a8cd7b37359a44ae705e3b",
-  apkSha256: "3aa4dcaf33c71cb4434a2856b8fb7ebca74cfe9d86cb46727a578f0a4a7364e9",
+  apkSha256: "",
   apiBase: "https://nx-sfy.weqofodiwaye06.workers.dev/api",
   downloadBase: "https://raw.githubusercontent.com/bazriadem57-png/redtmsystem/main/",
 };
@@ -22,6 +22,7 @@ const FORM_ATTESTATION_FIELDS = [
   "app_ver",
   "app_vname",
   "app_cert",
+  "app_apk",
   "app_dev",
   "app_inst",
   "app_ep",
@@ -33,7 +34,6 @@ const FORM_ATTESTATION_FIELDS = [
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const HEX32 = /^[0-9a-f]{32}$/;
-
 
 /* ===== NEW: RSA signing for /api ===== */
 let cachedKey = null;
@@ -199,9 +199,7 @@ async function admin(request, env, path, push) {
     const count = int(b.count, 1, 200), hours = int(b.hours, 1, 87600), max = int(b.maxDevices, 1, 100);
     const name = String(b.name || "").trim();
     if (name && (name.length < 4 || name.length > 64 || /[\x00-\x1f\x7f]/.test(name))) throw new Error("bad_name");
-    // عند أكثر من مفتاح بنفس الاسم تضاف لاحقة عشوائية لكل واحد
     const keys = Array.from({ length: count }, () => (!name ? newKey() : count === 1 ? name : name + "-" + newKey().slice(-4)));
-    // الفحص داخل نفس الاستعلام يمنع تكرار الاسم حتى مع اختلاف حالة الأحرف
     const made = await db.prepare(
       `INSERT INTO keys (key, days, hours, max_devices) SELECT value, ?1, ?2, ?3 FROM json_each(?4)
        WHERE NOT EXISTS (SELECT 1 FROM keys WHERE key COLLATE NOCASE IN (SELECT value FROM json_each(?4)))`
@@ -224,7 +222,6 @@ async function admin(request, env, path, push) {
       await db.prepare("UPDATE keys SET disabled = 1 - disabled WHERE id=?").bind(id).run();
     } else if (action === "renew") {
       const add = int(value, 1, 87600);
-      // النشط أو غير المفعل: تضاف المدة على الباقي. المنتهي: تبدأ المدة من الآن
       await db.prepare(
         `UPDATE keys SET
            hours = CASE WHEN activated_at + COALESCE(hours, days * 24) * 3600000 < ?1 THEN ?2 ELSE COALESCE(hours, days * 24) + ?2 END,
@@ -341,6 +338,7 @@ function parseChecks(value) {
 }
 
 // Canonical digest: NXAT1|pkg|ver|vname|cert|apk|dev|inst|ep|checks|ts|nonce
+// NOTE: app_apk is included in the digest so the client's digest matches, but its VALUE is NOT compared to manifest.
 async function computeIntegrityDigest(fields) {
   return sha256Hex([
     "NXAT1",
@@ -348,6 +346,7 @@ async function computeIntegrityDigest(fields) {
     fields.app_ver,
     fields.app_vname,
     fields.app_cert,
+    fields.app_apk,
     fields.app_dev,
     fields.app_inst,
     fields.app_ep,
@@ -369,7 +368,7 @@ async function validateAttestation(form, env) {
   for (const k of FORM_ATTESTATION_FIELDS) {
     if (fields[k].includes("|")) return { ok: false, errorCode: "INVALID_ATTESTATION_FIELD", detail: k };
   }
-  // 3) integrity digest
+  // 3) integrity digest (app_apk is part of digest but NOT compared to manifest value)
   const expectedDigest = await computeIntegrityDigest(fields);
   if (!constantTimeEqual(expectedDigest, fields.app_integrity.toLowerCase())) {
     return { ok: false, errorCode: "INTEGRITY_DIGEST_MISMATCH" };
@@ -390,12 +389,11 @@ async function validateAttestation(form, env) {
   for (const k of FORBIDDEN_SIGNALS) {
     if (checks[k] !== "0") return { ok: false, errorCode: "SIGNAL_DETECTED_" + k.toUpperCase() };
   }
-  // 7) official manifest comparisons
+  // 7) official manifest comparisons (apkSha256 check REMOVED - cert is source of truth)
   if (fields.app_pkg !== OFFICIAL_MANIFEST.packageName) return { ok: false, errorCode: "PACKAGE_MISMATCH" };
   if (fields.app_ver !== String(OFFICIAL_MANIFEST.versionCode)) return { ok: false, errorCode: "VERSION_CODE_MISMATCH" };
   if (fields.app_vname !== OFFICIAL_MANIFEST.versionName) return { ok: false, errorCode: "VERSION_NAME_MISMATCH" };
   if (fields.app_cert.toLowerCase() !== OFFICIAL_MANIFEST.certSha256) return { ok: false, errorCode: "CERT_MISMATCH" };
-  // APK hash check removed - signature (cert) is the source of truth
   const expectedEp = await sha256Hex(OFFICIAL_MANIFEST.apiBase + "|" + OFFICIAL_MANIFEST.downloadBase);
   if (fields.app_ep.toLowerCase() !== expectedEp) return { ok: false, errorCode: "ENDPOINT_MISMATCH" };
   if (!HEX64.test(fields.app_dev)) return { ok: false, errorCode: "DEVICE_FINGERPRINT_INVALID" };
@@ -731,7 +729,7 @@ dialog::backdrop{background:#000a}
 <dialog id="dlg"><p id="dlgText"></p><form method="dialog" class="row" style="margin-top:18px"><button value="yes" class="bad" data-t="yes"></button><button value="no" data-t="no"></button></form></dialog>
 <script>
 const TOKEN="token";
-const T={"en": {"logo": "Logo", "logout": "Log out", "signin": "Sign in", "password": "Password", "username": "Username", "enter": "Enter", "copy": "Copy", "copied": "Copied", "done": "Done", "fail": "Request failed", "yes": "Confirm", "no": "Cancel", "total": "Total", "active": "Active", "pending": "Pending", "disabled": "Stopped", "expired": "Expired", "dayU": "days", "hourU": "hours", "minU": "min", "left": "left", "devices": "Devices", "count": "Count", "copyAll": "Copy all new keys", "search": "Search a key...", "more": "Show more", "empty": "Nothing here yet", "too_many": "Too many attempts, wait 15 minutes", "wrong_password": "Wrong login details", "price": "Price ($)", "balance": "Balance", "subtitle": "License control panel", "remember": "Remember me (stay signed in)", "navKeys": "Keys", "navResellers": "Resellers", "navPlans": "Prices", "navMaint": "Maintenance", "generate": "Generate keys", "durationL": "Duration", "unit": "Unit", "create": "Create keys", "allKeys": "All keys", "danger": "Danger zone", "wipe": "Delete all keys", "globalM": "Global maintenance", "on": "Enable", "off": "Disable", "isOn": "ON", "isOff": "OFF", "versionM": "Version block", "versionLabel": "App version code", "addVer": "Put version in maintenance", "stop": "Stop", "start": "Activate", "reset": "Reset", "del": "Delete", "qDel": "Delete this key permanently?", "qWipe": "Delete ALL keys, including resellers' keys?", "qReset": "Unlink all devices from this key?", "qGlobal": "Put ALL versions in maintenance?", "by": "Reseller", "newRes": "New reseller", "editRes": "Edit reseller", "userHint": "English letters and numbers, 3 or more", "newPass": "New password (empty = no change)", "passHint": "Password (6 or more)", "save": "Save", "add": "Create", "edit": "Edit", "resList": "Reseller accounts", "amount": "Amount ($)", "plus": "Add balance", "minus": "Deduct", "zero": "Zero balance", "keysMade": "Keys made", "qDelRes": "Delete this reseller account? Keys already made keep working.", "qZero": "Set this reseller's balance to zero?", "name_taken": "Username already used", "bad_username": "Invalid username", "bad_pass": "Password needs 6 characters or more", "newPlan": "New price", "editPlan": "Edit price", "planList": "Current prices", "qDelPlan": "Delete this price?", "renew": "Renew", "renewGo": "Confirm renewal", "keyName": "Custom key (empty = random)", "hiddenHint": "Resellers' keys appear only when you search", "key_taken": "This key already exists", "bad_name": "Key must be 4 to 64 characters"}, "ar": {"logo": "الشعار", "logout": "خروج", "signin": "تسجيل الدخول", "password": "كلمة المرور", "username": "اسم المستخدم", "enter": "دخول", "copy": "نسخ", "copied": "تم النسخ", "done": "تم", "fail": "فشل الطلب", "yes": "تأكيد", "no": "إلغاء", "total": "الإجمالي", "active": "نشطة", "pending": "بانتظار التفعيل", "disabled": "موقوفة", "expired": "منتهية", "dayU": "يوم", "hourU": "ساعة", "minU": "دقيقة", "left": "متبقي", "devices": "الأجهزة", "count": "العدد", "copyAll": "نسخ كل المفاتيح الجديدة", "search": "ابحث عن مفتاح...", "more": "عرض المزيد", "empty": "لا يوجد شيء بعد", "too_many": "محاولات كثيرة، انتظر 15 دقيقة", "wrong_password": "بيانات الدخول غلط", "price": "السعر ($)", "balance": "الرصيد", "subtitle": "لوحة التحكم بالتراخيص", "remember": "تذكرني (أبقى متصلا)", "navKeys": "المفاتيح", "navResellers": "الموزعين", "navPlans": "الأسعار", "navMaint": "الصيانة", "generate": "توليد المفاتيح", "durationL": "المدة", "unit": "الوحدة", "create": "إنشاء مفاتيح", "allKeys": "كل المفاتيح", "danger": "منطقة الخطر", "wipe": "حذف جميع المفاتيح", "globalM": "الصيانة العامة", "on": "تفعيل", "off": "إيقاف", "isOn": "مفعلة", "isOff": "متوقفة", "versionM": "حظر النسخ", "versionLabel": "رقم النسخة (version code)", "addVer": "وضع النسخة في الصيانة", "stop": "إيقاف", "start": "تفعيل", "reset": "تصفير", "del": "حذف", "qDel": "حذف هذا المفتاح نهائيا؟", "qWipe": "حذف كل المفاتيح نهائيا، ومنها مفاتيح الموزعين؟", "qReset": "فك ربط كل الأجهزة من هذا المفتاح؟", "qGlobal": "وضع كل النسخ في الصيانة؟", "by": "الموزع", "newRes": "موزع جديد", "editRes": "تعديل موزع", "userHint": "أحرف إنجليزية وأرقام، 3 على الأقل", "newPass": "كلمة مرور جديدة (فارغة = بدون تغيير)", "passHint": "كلمة المرور (6 على الأقل)", "save": "حفظ", "add": "إنشاء", "edit": "تعديل", "resList": "حسابات الموزعين", "amount": "المبلغ ($)", "plus": "إعطاء رصيد", "minus": "إنقاص", "zero": "تصفير الرصيد", "keysMade": "المفاتيح المصنوعة", "qDelRes": "حذف حساب هذا الموزع؟ المفاتيح المصنوعة تبقى شغالة.", "qZero": "تصفير رصيد هذا الموزع؟", "name_taken": "اسم المستخدم مستعمل", "bad_username": "اسم المستخدم غير صالح", "bad_pass": "كلمة المرور 6 أحرف على الأقل", "newPlan": "سعر جديد", "editPlan": "تعديل السعر", "planList": "الأسعار الحالية", "qDelPlan": "حذف هذا السعر؟", "renew": "تجديد", "renewGo": "تأكيد التجديد", "keyName": "مفتاح باسمك (فارغ = عشوائي)", "hiddenHint": "مفاتيح الموزعين تظهر فقط عند البحث", "key_taken": "هذا المفتاح موجود من قبل", "bad_name": "المفتاح من 4 إلى 64 حرف"}};
+const T={"en": {"logo": "Logo", "logout": "Log out", "signin": "Sign in", "password": "Password", "username": "Username", "enter": "Enter", "copy": "Copy", "copied": "Copied", "done": "Done", "fail": "Request failed", "yes": "Confirm", "no": "Cancel", "total": "Total", "active": "Active", "pending": "Pending", "disabled": "Stopped", "expired": "Expired", "dayU": "days", "hourU": "hours", "minU": "min", "left": "left", "devices": "Devices", "count": "Count", "copyAll": "Copy all new keys", "search": "Search a key...", "more": "Show more", "empty": "Nothing here yet", "too_many": "Too many attempts, wait 15 minutes", "wrong_password": "Wrong login details", "price": "Price ($)", "balance": "Balance", "subtitle": "License control panel", "remember": "Remember me (stay signed in)", "navKeys": "Keys", "navResellers": "Resellers", "navPlans": "Prices", "navMaint": "Maintenance", "generate": "Generate keys", "durationL": "Duration", "unit": "Unit", "create": "Create keys", "allKeys": "All keys", "danger": "Danger zone", "wipe": "Delete all keys", "globalM": "Global maintenance", "on": "Enable", "off": "Disable", "isOn": "ON", "isOff": "OFF", "versionM": "Version block", "versionLabel": "App version code", "addVer": "Put version in maintenance", "stop": "Stop", "start": "Activate", "reset": "Reset", "del": "Delete", "qDel": "Delete this key permanently?", "qWipe": "Delete ALL keys, including resellers' keys?", "qReset": "Unlink all devices from this key?", "qGlobal": "Put ALL versions in maintenance?", "by": "Reseller", "newRes": "New reseller", "editRes": "Edit reseller", "userHint": "English letters and numbers, 3 or more", "newPass": "New password (empty = no change)", "passHint": "Password (6 or more)", "save": "Save", "add": "Create", "edit": "Edit", "resList": "Reseller accounts", "amount": "Amount ($)", "plus": "Add balance", "minus": "Deduct", "zero": "Zero balance", "keysMade": "Keys made", "qDelRes": "Delete this reseller account? Keys already made keep working.", "qZero": "Set this reseller's balance to zero?", "name_taken": "Username already used", "bad_username": "Invalid username", "bad_pass": "Password needs 6 characters or more", "newPlan": "New price", "editPlan": "Edit price", "planList": "Current prices", "qDelPlan": "Delete this price?", "renew": "Renew", "renewGo": "Confirm renewal", "keyName": "Custom key (empty = random)", "hiddenHint": "Resellers' keys appear only when you search", "key_taken": "This key already exists", "bad_name": "Key must be 4 to 64 characters"}, "ar": {"logo": "الشعار", "logout": "خروج", "signin": "تسجيل الدخول", "password": "كلمة المرور", "username": "اسم المستخدم", "enter": "دخول", "copy": "نسخ", "copied": "تم النسخ", "done": "تم", "fail": "فشل الطلب", "yes": "تأكيد", "no": "إلغاء", "total": "الإجمالي", "active": "نشطة", "pending": "بانتظار التفعيل", "disabled": "موقوفة", "expired": "منتهية", "dayU": "يوم", "hourU": "ساعة", "minU": "دقيقة", "left": "متبقي", "devices": "الأجهزة", "count": "العدد", "copyAll": "نسخ كل المفاتيح الجديدة", "search": "ابحث عن مفتاح...", "more": "عرض المزيد", "empty": "لا يوجد شيء بعد", "too_many": "محاولات كثيرة، انتظر 15 دقيقة", "wrong_password": "بيانات الدخول غلط", "price": "السعر ($)", "balance": "الرصيد", "subtitle": "لوحة التحكم بالتراخيص", "remember": "تذكرني (أبقى متصلا)", "navKeys": "المفاتيح", "navResellers": "الموزعين", "navPlans": "الأسعار", "navMaint": "الصيانة", "generate": "توليد المفاتيح", "durationL": "المدة", "unit": "الوحدة", "create": "إنشاء مفاتيح", "allKeys": "كل المفاتيح", "danger": "منطقة الخطر", "wipe": "حذف جميع المفاتيح", "globalM": "الصيانة العامة", "on": "تفعيل", "off": "إيقاف", "isOn": "مفعلة", "isOff": "متوقفة", "versionM": "حظر النسخ", "versionLabel": "رقم النسخة (version code)", "addVer": "وضع النسخة في الصيانة", "stop": "إيقاف", "start": "تفعيل", "reset": "تصفير", "del": "حذف", "qDel": "حذف هذا المفتاح نهائيا؟", "qWipe": "حذف كل المفاتيح نهائيا، ومنها مفاتيح الموزعين؟", "qReset": "فك فك كل الأجهزة من هذا المفتاح؟", "qGlobal": "وضع كل النسخ في الصيانة؟", "by": "الموزع", "newRes": "موزع جديد", "editRes": "تعديل موزع", "userHint": "أحرف إنجليزية وأرقام، 3 على الأقل", "newPass": "كلمة مرور جديدة (فارغة = بدون تغيير)", "passHint": "كلمة المرور (6 على الأقل)", "save": "حفظ", "add": "إنشاء", "edit": "تعديل", "resList": "حسابات الموزعين", "amount": "المبلغ ($)", "plus": "إعطاء رصيد", "minus": "إنقاص", "zero": "تصفير الرصيد", "keysMade": "المفاتيح المصنوعة", "qDelRes": "حذف حساب هذا الموزع؟ المفاتيح المصنوعة تبقى شغالة.", "qZero": "تصفير رصيد هذا الموزع؟", "name_taken": "اسم المستخدم مستعمل", "bad_username": "اسم المستخدم غير صالح", "bad_pass": "كلمة المرور 6 أحرف على الأقل", "newPlan": "سعر جديد", "editPlan": "تعديل السعر", "planList": "الأسعار الحالية", "qDelPlan": "حذف هذا السعر؟", "renew": "تجديد", "renewGo": "تأكيد التجديد", "keyName": "مفتاح باسمك (فارغ = عشوائي)", "hiddenHint": "مفاتيح الموزعين تظهر فقط عند البحث", "key_taken": "هذا المفتاح موجود من قبل", "bad_name": "المفتاح من 4 إلى 64 حرف"}};
 const LOGO_URL = "https://raw.githubusercontent.com/bazriadem57-png/redtmsystem/main/server/public/logo.png";
 const $ = id => document.getElementById(id);
 const store = {
@@ -806,7 +804,6 @@ function render(){
     return c;
   }));
   const q=$("search").value.trim().toUpperCase();
-  // مفاتيح الموزعين تظهر فقط عند البحث
   const found=data.keys.filter(k=>q?k.key.toUpperCase().includes(q)||(k.reseller||"").toUpperCase().includes(q):!k.byReseller);
   $("more").hidden=found.length<=limit;
   fill("keys",found.slice(0,limit).map(keyCard));
