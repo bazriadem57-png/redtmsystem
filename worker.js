@@ -3,6 +3,38 @@ const DAY = 24 * HOUR;
 const enc = new TextEncoder();
 const json = (data, status = 200) => Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
 const b64 = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+// ===== NX official manifest + integrity gate constants =====
+const OFFICIAL_MANIFEST = {
+  packageName: "com.nxcybeer.sfy",
+  versionCode: 5,
+  versionName: "1.2",
+  certSha256: "8b122f9b5528f15173cd7a2a0410d699d21aca7993a8cd7b37359a44ae705e3b",
+  apkSha256: "",
+  apiBase: "https://nx-sfy.weqofodiwaye06.workers.dev/api",
+  downloadBase: "https://raw.githubusercontent.com/bazriadem57-png/keys-sestel/main/",
+};
+
+const REQUIRED_CHECKS = ["pkg", "cert", "apk", "dev", "ep", "inst"];
+const FORBIDDEN_SIGNALS = ["root", "dbg", "frida", "emu"];
+const ALL_CHECK_KEYS = [...REQUIRED_CHECKS, ...FORBIDDEN_SIGNALS];
+const FORM_ATTESTATION_FIELDS = [
+  "app_pkg",
+  "app_ver",
+  "app_vname",
+  "app_cert",
+  "app_apk",
+  "app_dev",
+  "app_inst",
+  "app_ep",
+  "app_checks",
+  "app_integrity",
+  "app_ts",
+  "app_nonce",
+];
+
+const HEX64 = /^[0-9a-f]{64}$/;
+const HEX32 = /^[0-9a-f]{32}$/;
+
 
 /* ===== NEW: RSA signing for /api ===== */
 let cachedKey = null;
@@ -277,10 +309,128 @@ async function admin(request, env, path, push) {
   return json({ error: "not_found" }, 404);
 }
 
+// ---------- Integrity attestation helpers (server-side only) ----------
+async function sha256Hex(input) {
+  const data = typeof input === "string" ? enc.encode(input) : input;
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function constantTimeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function parseChecks(value) {
+  if (typeof value !== "string") return null;
+  const parts = value.split(";");
+  if (parts.length !== ALL_CHECK_KEYS.length) return null;
+  const map = {};
+  for (const part of parts) {
+    const i = part.indexOf("=");
+    if (i <= 0) return null;
+    const k = part.slice(0, i);
+    const v = part.slice(i + 1);
+    if (map[k] !== undefined) return null;
+    if (v !== "0" && v !== "1") return null;
+    map[k] = v;
+  }
+  for (const k of ALL_CHECK_KEYS) if (map[k] === undefined) return null;
+  return map;
+}
+
+// Canonical digest: NXAT1|pkg|ver|vname|cert|apk|dev|inst|ep|checks|ts|nonce
+async function computeIntegrityDigest(fields) {
+  return sha256Hex([
+    "NXAT1",
+    fields.app_pkg,
+    fields.app_ver,
+    fields.app_vname,
+    fields.app_cert,
+    fields.app_apk,
+    fields.app_dev,
+    fields.app_inst,
+    fields.app_ep,
+    fields.app_checks,
+    fields.app_ts,
+    fields.app_nonce,
+  ].join("|"));
+}
+
+async function validateAttestation(form, env) {
+  const fields = {};
+  for (const [k, v] of form.entries()) fields[k] = String(v);
+
+  // 1) All 12 app_ fields present and non-empty
+  for (const k of FORM_ATTESTATION_FIELDS) {
+    if (!fields[k]) return { ok: false, errorCode: "MISSING_ATTESTATION", detail: k };
+  }
+  // 2) No "|" inside attestation values (canonical ambiguity)
+  for (const k of FORM_ATTESTATION_FIELDS) {
+    if (fields[k].includes("|")) return { ok: false, errorCode: "INVALID_ATTESTATION_FIELD", detail: k };
+  }
+  // 3) integrity digest
+  const expectedDigest = await computeIntegrityDigest(fields);
+  if (!constantTimeEqual(expectedDigest, fields.app_integrity.toLowerCase())) {
+    return { ok: false, errorCode: "INTEGRITY_DIGEST_MISMATCH" };
+  }
+  // 4) timestamp freshness
+  if (!/^\d{1,16}$/.test(fields.app_ts)) return { ok: false, errorCode: "INVALID_TIMESTAMP" };
+  const ts = Number(fields.app_ts);
+  if (!Number.isSafeInteger(ts)) return { ok: false, errorCode: "INVALID_TIMESTAMP" };
+  if (Math.abs(Date.now() - ts) > 300000) return { ok: false, errorCode: "TIMESTAMP_OUT_OF_WINDOW" };
+  // 5) nonce format
+  if (!/^[0-9a-f]{32}$/.test(fields.app_nonce)) return { ok: false, errorCode: "INVALID_NONCE" };
+  // 6) checks
+  const checks = parseChecks(fields.app_checks);
+  if (!checks) return { ok: false, errorCode: "INVALID_CHECKS_FORMAT" };
+  for (const k of REQUIRED_CHECKS) {
+    if (checks[k] !== "1") return { ok: false, errorCode: "CHECK_FAILED_" + k.toUpperCase() };
+  }
+  for (const k of FORBIDDEN_SIGNALS) {
+    if (checks[k] !== "0") return { ok: false, errorCode: "SIGNAL_DETECTED_" + k.toUpperCase() };
+  }
+  // 7) official manifest comparisons
+  if (fields.app_pkg !== OFFICIAL_MANIFEST.packageName) return { ok: false, errorCode: "PACKAGE_MISMATCH" };
+  if (fields.app_ver !== String(OFFICIAL_MANIFEST.versionCode)) return { ok: false, errorCode: "VERSION_CODE_MISMATCH" };
+  if (fields.app_vname !== OFFICIAL_MANIFEST.versionName) return { ok: false, errorCode: "VERSION_NAME_MISMATCH" };
+  if (fields.app_cert.toLowerCase() !== OFFICIAL_MANIFEST.certSha256) return { ok: false, errorCode: "CERT_MISMATCH" };
+  const officialApkSha = String((env && env.ORIGINAL_APK_SHA256) || OFFICIAL_MANIFEST.apkSha256 || "").toLowerCase();
+  if (!officialApkSha || fields.app_apk.toLowerCase() !== officialApkSha) return { ok: false, errorCode: "APK_HASH_MISMATCH" };
+  const expectedEp = await sha256Hex(OFFICIAL_MANIFEST.apiBase + "|" + OFFICIAL_MANIFEST.downloadBase);
+  if (fields.app_ep.toLowerCase() !== expectedEp) return { ok: false, errorCode: "ENDPOINT_MISMATCH" };
+  if (!HEX64.test(fields.app_dev)) return { ok: false, errorCode: "DEVICE_FINGERPRINT_INVALID" };
+  if (!HEX64.test(fields.app_inst)) return { ok: false, errorCode: "INSTALLER_HASH_INVALID" };
+  return { ok: true, fields };
+}
+
+function blockedResponse(code, env) {
+  const payload = {
+    status: "blocked",
+    blocked: true,
+    integrity_blocked: true,
+    error_code: code,
+    message: "App integrity check failed",
+    server_timestamp: Math.floor(Date.now() / 1000),
+    global_maintenance: false,
+    blocked_versions: [],
+  };
+  return signedResponse(payload, env).then((res) => {
+    res.headers.set("X-NX-Blocked", "1");
+    res.headers.set("X-NX-Error-Code", code);
+    return res;
+  });
+}
+
 /* ---------- app (SIGNED RESPONSES) ---------- */
 async function appApi(request, env) {
   const db = env.DB;
   const f = await request.formData();
+  // NEW: server-side multi-signal integrity gate (fail closed on any mismatch).
+  const att = await validateAttestation(f, env);
+  if (!att.ok) return blockedResponse(att.errorCode, env);
   const key = String(f.get("license_key") || "").trim();
   const deviceId = String(f.get("device_id") || "").slice(0, 100);
   const login = f.get("mode") === "login";
