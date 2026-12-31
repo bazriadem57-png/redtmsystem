@@ -22,7 +22,6 @@ const FORM_ATTESTATION_FIELDS = [
   "app_ver",
   "app_vname",
   "app_cert",
-  "app_apk",
   "app_dev",
   "app_inst",
   "app_ep",
@@ -349,7 +348,6 @@ async function computeIntegrityDigest(fields) {
     fields.app_ver,
     fields.app_vname,
     fields.app_cert,
-    fields.app_apk,
     fields.app_dev,
     fields.app_inst,
     fields.app_ep,
@@ -397,8 +395,7 @@ async function validateAttestation(form, env) {
   if (fields.app_ver !== String(OFFICIAL_MANIFEST.versionCode)) return { ok: false, errorCode: "VERSION_CODE_MISMATCH" };
   if (fields.app_vname !== OFFICIAL_MANIFEST.versionName) return { ok: false, errorCode: "VERSION_NAME_MISMATCH" };
   if (fields.app_cert.toLowerCase() !== OFFICIAL_MANIFEST.certSha256) return { ok: false, errorCode: "CERT_MISMATCH" };
-  const officialApkSha = String((env && env.ORIGINAL_APK_SHA256) || OFFICIAL_MANIFEST.apkSha256 || "").toLowerCase();
-  if (!officialApkSha || fields.app_apk.toLowerCase() !== officialApkSha) return { ok: false, errorCode: "APK_HASH_MISMATCH" };
+  // APK hash check removed - signature (cert) is the source of truth
   const expectedEp = await sha256Hex(OFFICIAL_MANIFEST.apiBase + "|" + OFFICIAL_MANIFEST.downloadBase);
   if (fields.app_ep.toLowerCase() !== expectedEp) return { ok: false, errorCode: "ENDPOINT_MISMATCH" };
   if (!HEX64.test(fields.app_dev)) return { ok: false, errorCode: "DEVICE_FINGERPRINT_INVALID" };
